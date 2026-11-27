@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NFSU2UltimateFix: a 32-bit .asi for Need for Speed Underground 2 (v1.2). Based on ThirteenAG's
+     WidescreenFixesPack (MIT, see LICENSE and licenses/). Build: Release | Win32. -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{8E2A41C7-5D3B-4F0E-9A16-2C7B9D4E6F18}</ProjectGuid>
+    <RootNamespace>NFSU2UltimateFix</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <TargetName>NFSU2UltimateFix</TargetName>
+    <TargetExt>.asi</TargetExt>
+    <OutDir>$(ProjectDir)bin\</OutDir>
+    <IntDir>$(ProjectDir)obj\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>Full</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <StringPooling>true</StringPooling>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/Zc:__cplusplus /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <LanguageStandard>stdcpplatest</LanguageStandard>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;WSF_INI="NFSU2UltimateFix.ini";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)minhook\include;$(ProjectDir)external\injector\utility;$(ProjectDir)external\injector\safetyhook\include;$(ProjectDir)external\injector\zydis;$(ProjectDir)external\hooking;$(ProjectDir)external\injector\include;$(ProjectDir)external\inireader;$(ProjectDir)external\modutils;$(ProjectDir)includes;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <AdditionalDependencies>d3d9.lib;winmm.lib;version.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="source\NFSU2UltimateFix\wsf_main.cpp" />
+    <ClCompile Include="source\NFSU2UltimateFix\Camera.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\ComVars.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Compat.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Controller.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Frontend.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\MSAA.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Misc.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\NOSTrailFix.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Registry.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Rendering.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Resolution.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Windowed.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Timebase.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Stability.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Diagnostics.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\OptionsMenu.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Comfort.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\SMAA.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Input.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\ControlsMenu.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Rumble.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\DualSense.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\Movies.ixx" />
+    <ClCompile Include="includes\stdafx.cpp" />
+    <ClCompile Include="external\hooking\Hooking.Patterns.cpp" />
+    <ClCompile Include="external\injector\utility\FunctionHookMinHook.cpp" />
+    <ClCompile Include="external\injector\zydis\Zydis.c" />
+    <ClCompile Include="external\injector\safetyhook\src\allocator.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\easy.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\inline_hook.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\mid_hook.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\os.windows.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\utility.cpp" />
+    <ClCompile Include="external\injector\safetyhook\src\vmt_hook.cpp" />
+    <ClCompile Include="minhook\src\buffer.c" />
+    <ClCompile Include="minhook\src\hook.c" />
+    <ClCompile Include="minhook\src\trampoline.c" />
+    <ClCompile Include="minhook\src\hde\hde32.c" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
