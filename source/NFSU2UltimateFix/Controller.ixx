@@ -29,9 +29,10 @@ public:
             // [CONTROLLER] ButtonIcons picks the button names the menus show (it replaces ImproveGamepadSupport).
             //   0 = follow the device used last (pad: Xbox or PlayStation names, keyboard / mouse: keys)
             //   1 = Xbox, 2 = PlayStation, 3 = keyboard
+            //   4 = off: the menu help texts stay as in the original game, the controls page names follow the device
             // The pad itself is read by Input.ixx (or XtendedInput).
             // nButtonIcons and fStickDeadzone live in ComVars; the Advanced page changes them at run time.
-            static auto IconMode = []() { return nButtonIcons ? nButtonIcons : (bLastInputWasPad ? (bPadIsPlayStation ? 2 : 1) : 3); };
+            static auto IconMode = []() { return (nButtonIcons && nButtonIcons != 4) ? nButtonIcons : (bLastInputWasPad ? (bPadIsPlayStation ? 2 : 1) : 3); };
 
             // Menu help texts ("Continue" -> "(A) Continue").
             {
@@ -57,7 +58,7 @@ public:
                         auto it = std::find(vMenuStrings.begin(), vMenuStrings.end(), pszStr);
                         auto i = std::distance(vMenuStrings.begin(), it);
 
-                        if (it != vMenuStrings.end())
+                        if (it != vMenuStrings.end() && nButtonIcons != 4)
                         {
                             const int mode = IconMode();
                             regs.eax = (uint32_t)(mode == 1 ? vMenuStringsXBOX[i] : mode == 2 ? vMenuStringsPS[i] : vMenuStringsPC[i]).c_str();

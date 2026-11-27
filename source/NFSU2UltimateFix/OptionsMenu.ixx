@@ -581,18 +581,18 @@ namespace OM
     }
     void __fastcall BindDraw(void* w, void*) { Printf(Field(w, 0x2C), "%s", "Bindings"); }
 
-    // Button Icons (ComVars nButtonIcons, [CONTROLLER] ButtonIcons): Auto / Xbox / PlayStation / Keyboard
+    // Button Icons (ComVars nButtonIcons, [CONTROLLER] ButtonIcons): Auto / Xbox / PlayStation / Keyboard / Off
     void __fastcall IconsDraw(void* w, void*)
     {
-        static const char* const names[] = { "Auto", "Xbox", "PlayStation", "Keyboard" };
+        static const char* const names[] = { "Auto", "Xbox", "PlayStation", "Keyboard", "Off" };
         Printf(Field(w, 0x2C), "%s", "Button Icons");
-        Printf(Field(w, 0x30), "%s", names[std::clamp(nButtonIcons, 0, 3)]);
+        Printf(Field(w, 0x30), "%s", names[std::clamp(nButtonIcons, 0, 4)]);
     }
     void __fastcall IconsAct(void* w, void*, const char* pkg, uint32_t msg)
     {
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
-            nButtonIcons = (nButtonIcons + (msg == PAD_RIGHT ? 1 : 3)) % 4;
+            nButtonIcons = (nButtonIcons + (msg == PAD_RIGHT ? 1 : 4)) % 5;
             IniSetInt("CONTROLLER", "ButtonIcons", nButtonIcons);
             Blink(w, msg);
         }

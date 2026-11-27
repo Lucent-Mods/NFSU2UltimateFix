@@ -48,7 +48,7 @@ export bool bPadIsPlayStation = false;     // the pad in use is a DualSense (Dua
 export bool bLastInputWasPad = false;      // button texts: the last input came from a pad (Controller.ixx, Input.ixx)
 export bool bNativeInput = false;          // the built-in controller support runs (Input.ixx)
 export bool bRecordingStepInput = false;   // the input of a world step that a replay records is being read (Timebase.ixx)
-export int nButtonIcons = 0;               // [CONTROLLER] ButtonIcons: 0 auto, 1 Xbox, 2 PlayStation, 3 keyboard (read by Input.ixx, set by the menu)
+export int nButtonIcons = 0;               // [CONTROLLER] ButtonIcons: 0 auto, 1 Xbox, 2 PlayStation, 3 keyboard, 4 off (read by Input.ixx, set by the menu)
 export float fStickDeadzone[2] = { 10.0f, 10.0f };   // [MISC] Left / RightStickDeadzone in % (read by Input.ixx, set by the menu)
 
 export int SimRate = -1;

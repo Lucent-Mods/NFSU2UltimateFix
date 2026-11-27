@@ -731,7 +731,7 @@ namespace IN
         done = true;
         CIniReader ini(WSF_INI);
         // shared with Controller.ixx (its DirectInput path) and the Advanced page: read whichever path runs
-        nButtonIcons = std::clamp(ini.ReadInteger("CONTROLLER", "ButtonIcons", 0), 0, 3);
+        nButtonIcons = std::clamp(ini.ReadInteger("CONTROLLER", "ButtonIcons", 0), 0, 4);
         fStickDeadzone[0] = std::clamp(ini.ReadFloat("CONTROLLER", "LeftStickDeadzone", 10.0f), 0.0f, 90.0f);
         fStickDeadzone[1] = std::clamp(ini.ReadFloat("CONTROLLER", "RightStickDeadzone", 10.0f), 0.0f, 90.0f);
         if (ini.ReadInteger("CONTROLLER", "NativeInput", 1) == 0) { DiagNote("Input: built-in controller support off (INI)"); return; }
@@ -810,7 +810,7 @@ std::string InputBindingText(int row, int col)
     if (col == 0)
     {
         const WORD b = IN::PadBind(row);
-        return b ? ConvertBitmaskToControlString(nButtonIcons == 2 || (nButtonIcons == 0 && bPadIsPlayStation) ? 1 : 0, b) : "";
+        return b ? ConvertBitmaskToControlString(nButtonIcons == 2 || ((nButtonIcons == 0 || nButtonIcons == 4) && bPadIsPlayStation) ? 1 : 0, b) : "";
     }
     const BYTE vk = IN::KeyBind(row);
     return vk ? ControlsTextsPC[vk] : "";
