@@ -49,6 +49,8 @@ namespace CF
     bool InRace()
     {
         if (!pGameFlowState || *pGameFlowState != 6) return false;
+        // The dyno (RaceMode 0x89E7B0 == 8) runs as a race, but its tuning screens are menus that take the mouse.
+        if (*reinterpret_cast<const int*>(0x89E7B0) == 8) return false;
         const int* rc = Rc();
         return rc && (rc[0] == 2 || rc[0] == 4 || rc[0] == 5);   // flyby, driving, instant replay (not pause / post-race)
     }

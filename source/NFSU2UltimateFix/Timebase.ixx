@@ -689,7 +689,10 @@ namespace TB
         At<int>(pNeedPrepare) = 0;
         if (joy)
         {
-            bRecordingStepInput = ReplayRecording();   // Input.ixx keeps the front-end events out of the recording
+            // Input.ixx keeps the front-end events out of the recording. The dyno (RaceMode 0x89E7B0 == 8) records too
+            // (setup 0x57AAD0 only skips modes 0 and 7), but its tuning screens read their menu input inside the world
+            // step and there is no replay of it to protect.
+            bRecordingStepInput = ReplayRecording() && *reinterpret_cast<const int*>(0x89E7B0) != 8;
             reinterpret_cast<void(__cdecl*)()>(fnGenerateJoyEvents)();
             bRecordingStepInput = false;
         }

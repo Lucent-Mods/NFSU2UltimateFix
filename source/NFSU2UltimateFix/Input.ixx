@@ -233,7 +233,7 @@ namespace IN
     // Return 0 for no change, JoyEvent for "released", JoyEvent + (value << 8) for "pressed" / an analog value.
     int __cdecl ScanNone(void*, unsigned*, unsigned, ScannerConfig*, void*) { return 0; }
 
-    // Front-end events (FENG_* 0x1E..0x33) are not recorded into a replay. The game's driving action map has none,
+    // Front-end events (FENG_START..FENG_QUIT, 0x1E..0x32) are not recorded into a replay. The game's driving action map has none,
     // so a vanilla replay never holds them. Otherwise the replay would drive its own menu (nitro = back ends it, A pauses).
     // This applies only while the input of a recorded world step is read (Timebase.ixx sets the flag around
     // GenerateJoyEvents). The pause menu reads its input outside the world step, and the replay screen does not record.

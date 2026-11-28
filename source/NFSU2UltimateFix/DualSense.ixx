@@ -157,8 +157,9 @@ namespace DS
             const float r = atan2f(-ax, sqrtf(ay * ay + az * az)) * 57.29578f;   // turned left = negative
             roll += (r - roll) * 0.15f;                                   // about 25 ms at 250 reports a second
             // Only while driving (world, race coordinator "driving"). In menus and the pause a tilted controller would scroll.
+            // The dyno (RaceMode 0x89E7B0 == 8) counts as driving too, but its tuning screens are menus.
             const int* rc = GameFlowManager::pRaceCoordinator ? *GameFlowManager::pRaceCoordinator : nullptr;
-            const bool driving = *reinterpret_cast<const int*>(0x8654A4) == 6 && rc && rc[0] == 4;
+            const bool driving = *reinterpret_cast<const int*>(0x8654A4) == 6 && rc && rc[0] == 4 && *reinterpret_cast<const int*>(0x89E7B0) != 8;
             if (bGyro && driving && fabsf(gyroRange) > gyroDead)
             {
                 const float a = fabsf(roll) <= gyroDead ? 0.0f : (fabsf(roll) - gyroDead) / (fabsf(gyroRange) - gyroDead);
