@@ -107,6 +107,7 @@ namespace DG
         { "graphics", "brightness", "graphics", "brightness" },
         { "graphics", "gamma", "graphics", "gamma" },
         { "graphics", "fixfov", "main", "fixfov" },
+        { "graphics", "fovscaling", "main", "scaling" },
         { "graphics", "raindropletsscale", "misc", "raindropletsscale" },
         { "graphics", "lighttrailblend", "graphics", "lighttrailblend" },
         { "hud", "fixhud", "main", "fixhud" },

@@ -22,6 +22,7 @@ AnisotropyLevel = 16                     ; Anisotropic filtering level (2, 4, 8,
 Brightness = 100                         ; Picture brightness in percent (50 - 150, 100 = unchanged). In the game: Options > Display > Customize
 Gamma = 2.2                              ; Picture gamma, separate from Brightness (1.6 - 2.8, 2.2 = unchanged; lower = brighter mid-tones, higher = darker). In the game: Options > Display > Advanced
 FixFOV = 1                               ; Hor+ field of view: the same vertical view at every aspect ratio, wider screens see more to the sides. 0 = the game's 4:3 view stretched
+FOVScaling = 1                           ; Correct proportions in the race views (round is round). The game's own projection draws the picture about 9 % too wide; this works out the exact correction. Needs FixFOV. 0 = as before
 RainDropletsScale = 0.5                  ; Size of the rain drops on the screen (1.0 = the game's size)
 LightTrailBlend = 1                      ; 0 = light trails are added onto the picture (game) | 1 = blended so that they never go brighter than white (no blown-out flares)
 

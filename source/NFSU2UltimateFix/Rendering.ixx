@@ -43,6 +43,43 @@ namespace VideoColors
     }
 }
 
+// [GRAPHICS] FOVScaling: square pixels in the race views.
+// The projection 0x5C7EC0 builds x = flt1 / tan(ax) and y = flt3 / tan(ay) with two separate angles:
+//   ax = fov * [0x7A27DC] * 0.5,  ay = fov * ([0x7A27E0] / [0x7A27D8]) * flt2   (fov: camera +0xC4, 0x10000 = 360 degrees)
+// FixFOV keeps y at 1.22 and gives x only (4/3) / aspect, so the picture comes out about 9 % too wide.
+// For a round circle x must be y / aspect, so flt1 = flt3 * tan(ax) / tan(ay) / aspect.
+// Both angles are worked out with the same x87 steps as the game (same rounding, truncated like __ftol2)
+// and fed to the game's own bSin / bCos, so the ratio matches what the projection really uses.
+static float SquarePixelScale(uint16_t fov, float flt2, float flt3)
+{
+    static auto bSin = reinterpret_cast<float(__cdecl*)(uint16_t)>(0x43C2B0);
+    static auto bCos = reinterpret_cast<float(__cdecl*)(uint16_t)>(0x43C370);
+    const int iFov = fov;
+    float xMul = *reinterpret_cast<const float*>(0x7A27DC), yMul, half = 0.5f;
+    const float* yNum = reinterpret_cast<const float*>(0x7A27E0);
+    const float* yDen = reinterpret_cast<const float*>(0x7A27D8);
+    int angX, angY;
+    _asm
+    {
+        mov    eax, yNum
+        fld    dword ptr [eax]
+        mov    eax, yDen
+        fdiv   dword ptr [eax]
+        fstp   yMul
+        fild   iFov
+        fmul   xMul
+        fmul   half
+        fisttp angX
+        fild   iFov
+        fmul   yMul
+        fmul   flt2
+        fisttp angY
+    }
+    const float tanX = bSin(uint16_t(angX)) / bCos(uint16_t(angX));
+    const float tanY = bSin(uint16_t(angY)) / bCos(uint16_t(angY));
+    return flt3 * tanX / (tanY * GetAspectRatio());
+}
+
 class Rendering
 {
 public:
@@ -52,6 +89,7 @@ public:
         {
             CIniReader iniReader(WSF_INI);
             bool bFixFOV = iniReader.ReadInteger("GRAPHICS", "FixFOV", 1) != 0;
+            static bool bFOVScaling = iniReader.ReadInteger("GRAPHICS", "FOVScaling", 1) != 0;
             static float fRainDropletsScale = iniReader.ReadFloat("GRAPHICS", "RainDropletsScale", 0.5f);
 
             // Movie colours: hook the game's table builder 0x7004F7 (bytes checked) and rebuild after it.
@@ -97,7 +135,7 @@ public:
 
                         if (regs.ecx == 1 || regs.ecx == 4) //Headlights stretching, reflections etc
                         {
-                            flt1 = hor3DScale;
+                            flt1 = bFOVScaling ? SquarePixelScale(*(uint16_t*)(regs.edi + 0xC4), f043511, f122) : hor3DScale;
                             flt2 = f043511;
                             flt3 = f122;
                         }
