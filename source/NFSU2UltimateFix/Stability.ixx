@@ -422,7 +422,8 @@ public:
 
             // 3. LAA: only when the EXE is large address aware.
             if (!bLAAFix) DiagNote("Stability: LAAFix off");
-            else if (!ImageIsLAA()) DiagNote("Stability: LAAFix not needed (SPEED2.EXE has no 4 GB patch)");
+            else if (!ImageIsLAA()) DiagNote("Stability: WARNING - SPEED2.EXE has no 4 GB patch, the game can use only 2 GB. "
+                                             "With HD texture or car mods this is the usual 'out of memory' crash. Apply a 4 GB patch (see readme).");
             if (bLAAFix && ImageIsLAA())
             {
                 uint8_t* f = reinterpret_cast<uint8_t*>(freeFn);

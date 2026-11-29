@@ -76,6 +76,7 @@
     <ClCompile Include="source\NFSU2UltimateFix\Rumble.ixx" />
     <ClCompile Include="source\NFSU2UltimateFix\DualSense.ixx" />
     <ClCompile Include="source\NFSU2UltimateFix\Movies.ixx" />
+    <ClCompile Include="source\NFSU2UltimateFix\ButtonIcons.ixx" />
     <ClCompile Include="includes\stdafx.cpp" />
     <ClCompile Include="external\hooking\Hooking.Patterns.cpp" />
     <ClCompile Include="external\injector\utility\FunctionHookMinHook.cpp" />

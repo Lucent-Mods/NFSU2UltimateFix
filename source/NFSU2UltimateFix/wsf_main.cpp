@@ -71,6 +71,13 @@ void Init()
         WFP::onEndScene().executeAll();
     });
 
+    // Real pixels before anything asks for a monitor's size. Without it Windows scales GetMonitorInfo by the display
+    // scaling (2560x1440 at 150 % reads 1707x960) while EnumDisplaySettings lists the real modes, so the desktop size
+    // is not found in the mode list. Per monitor, so a second screen with another scaling reads right too.
+    // (looked up by name: targetver.h keeps the Windows headers below Windows 10)
+    if (auto setDpi = reinterpret_cast<BOOL(WINAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")))
+        setDpi(reinterpret_cast<HANDLE>(-4));   // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+
     // Pick the monitor first. The window, the resolution list and the desktop size all follow it.
     // [DISPLAY] Monitor: 0 = primary display.
     if (const int monitor = CIniReader(WSF_INI).ReadInteger("DISPLAY", "Monitor", 0); monitor > 0)

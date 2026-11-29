@@ -23,6 +23,8 @@ import Input;
 //     - The game's own wait (pulse, input lock, redraw once the flag is 0 again) does the rest. Esc / Back cancel.
 //  3. NotificationMessage (vtable copy of 0x797DE4, slot 2)
 //     - "Reset Keys To Default" (0xEFEDCBA0) writes the default bindings.
+//     - PAD_BUTTON1 (X, keyboard C by default; the package forwards it, the game ignores it) clears the binding in focus.
+//       Not on the menu page, so the menus can always be reached.
 //     - The device-change rebuild (0xAF0BBD92) is dropped, since there are no DirectInput devices.
 //     - Left / right on the head line (no row in focus, the former device selector) turns the page: driving, more, menus.
 //       The rows are rebuilt the way a device change did it (0x4CB7C0 tear down, rows, 0x4DEE90).
@@ -48,7 +50,7 @@ namespace CM
     int* const pWaitFlag = reinterpret_cast<int*>(0x874F7C);   // device 0 +0x33C: the page waits while it is not 0
 
     constexpr uint32_t MSG_RESET_YES = 0xEFEDCBA0, MSG_DEVICE_CHANGED = 0xAF0BBD92, MSG_REDRAW = 0x92B703B5;
-    constexpr uint32_t PAD_LEFT = 0x9120409E, PAD_RIGHT = 0xB5971BF1;
+    constexpr uint32_t PAD_LEFT = 0x9120409E, PAD_RIGHT = 0xB5971BF1, PAD_BUTTON1 = 0xC519BFC0;
     constexpr uint32_t STR_HEADER0 = 0x666593C4, STR_HEADER1 = 0x59ABA1E8;
 
     void* dataVtbl[16];
@@ -167,6 +169,13 @@ namespace CM
         if ((msg == PAD_LEFT || msg == PAD_RIGHT) && !*reinterpret_cast<void**>(scr + 0x64) && !*pWaitFlag)
         {
             TurnPage(scr, msg);
+            return;
+        }
+        if (msg == PAD_BUTTON1 && !*pWaitFlag)                     // X / the menu's button 1 key: clear the focused binding
+        {
+            void* focus = *reinterpret_cast<void**>(scr + 0x64);
+            if (focus && *reinterpret_cast<void***>(focus) == dataVtbl && InputClearBinding(At(focus, 0x38), At(focus, 0x3C)))
+                VCall(focus, 3);
             return;
         }
         if (msg == MSG_RESET_YES)

@@ -10,6 +10,9 @@ Install
 Settings: in the game (Options > Display > Advanced, Options > Controller,
 Options > Audio) or in scripts\NFSU2UltimateFix.ini.
 
+Recommended: a 4 GB patch (Large Address Aware) for SPEED2.EXE. Without it
+the game has only 2 GB of memory, the usual crash with HD texture or car mods.
+
 DualSense: turn Steam Input off for the game.
 
 Based on ThirteenAG's WidescreenFix. Credits and licenses: licenses folder.

@@ -183,6 +183,9 @@ namespace HUDL
         set("WrongWayImage", -1, 1); set("GPS_Search_Group", -1, 1);                                   // on / at the minimap
         set("BestTimeCounter", 1, -1); set("Leader_bottom", 1, -1);                                    // the leaderboard, top right
         set("SP_Trick_Type", 1, 1); set("SP_Trick_Point", 1, 1); set("SlowMessage", 1, 1);           // texts at the tachometer / N2O
+        // The drift HUD's multiplier group (X2 .. X5, "Gain X with") sits at y -66, but its texts are drawn about 85 units higher,
+        // between Best and Total in the top left corner. It has no name in the package, only this hash.
+        overrides[0x7BE44FAA] = static_cast<int16_t>((-1 << 8) | (-1 & 0xFF));
     }
 
     // Root objects that belong to another root object take its anchor, so both scale around the same point.

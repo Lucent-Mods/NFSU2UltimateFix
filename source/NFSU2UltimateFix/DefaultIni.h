@@ -35,6 +35,8 @@ FEScale = 1.00                           ; Size of the menus (1.00 = the game's,
 AutoFitFE = 0                            ; 1 = shrinks the 16:9 menus to fit screens narrower than 16:9
 DisableCutsceneBorders = 1               ; Removes the black bars at the top and bottom in cutscenes
 HideCursorInRace = 1                     ; Hides the mouse cursor while racing. The menus keep it
+HideHUDKey = U                           ; Key that hides / shows the whole race HUD, for screenshots and videos (as in the controls file: U, VK_HOME, ...). Empty = none
+HideHUDButton =                          ; Pad button for the same (XINPUT_GAMEPAD_...), e.g. XINPUT_GAMEPAD_RIGHT_THUMB. Empty = none
 
 [MOVIES]
 MP4Movies = 1                            ; 1 = a film with an MP4 file next to it (MOVIES\<name>.mp4, H.264 + AAC) plays that MP4. Films without one play as before. 0 = only the game's own films

@@ -101,6 +101,21 @@ namespace WM
     //  - Borderless fullscreen fills the monitor at the picture's aspect ratio.
     //  - A window keeps the picture's size, but never exceeds the monitor's work area (frame and taskbar included).
     //    Otherwise a screen-sized window looks like borderless fullscreen with its title bar off screen.
+    // Frame size at the target monitor's scaling. The process is per-monitor DPI aware (wsf_main.cpp), and plain
+    // AdjustWindowRectEx uses the primary monitor's scaling, so on a monitor with another one the client size came out wrong.
+    void AdjustFrame(RECT* r, LONG style, LONG exStyle)
+    {
+        using AdjustFn = BOOL(WINAPI*)(RECT*, DWORD, BOOL, DWORD, UINT);
+        using MonitorDpiFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static auto adjust = reinterpret_cast<AdjustFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+        static auto monitorDpi = reinterpret_cast<MonitorDpiFn>(GetProcAddress(LoadLibraryW(L"shcore.dll"), "GetDpiForMonitor"));
+        UINT dx = 0, dy = 0;
+        if (adjust && monitorDpi && SUCCEEDED(monitorDpi(GetTargetMonitor(), 0, &dx, &dy)) && dx)   // 0 = MDT_EFFECTIVE_DPI
+            adjust(r, style, FALSE, exStyle, dx);
+        else
+            AdjustWindowRectEx(r, style, FALSE, exStyle);
+    }
+
     void Place(int w = 0, int h = 0)
     {
         using namespace WindowedModeWrapper;
@@ -126,7 +141,7 @@ namespace WM
         }
         const LONG exStyle = GetWindowLong(GameHWND, GWL_EXSTYLE);
         RECT frame = { 0, 0, 0, 0 };
-        AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+        AdjustFrame(&frame, style, exStyle);
 
         MONITORINFO mi = { sizeof(MONITORINFO) };
         GetMonitorInfo(GetTargetMonitor(), &mi);
@@ -138,7 +153,7 @@ namespace WM
 
         SetWindowLong(GameHWND, GWL_STYLE, style);
         RECT r = { 0, 0, w, h };
-        AdjustWindowRectEx(&r, style, FALSE, exStyle);
+        AdjustFrame(&r, style, exStyle);
         const int outerW = r.right - r.left, outerH = r.bottom - r.top;
         SetWindowPos(GameHWND, nullptr, area.left + (area.right - area.left - outerW) / 2, area.top + (area.bottom - area.top - outerH) / 2,
                      outerW, outerH, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);

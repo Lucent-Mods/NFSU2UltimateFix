@@ -1,6 +1,7 @@
 module;
 
 #include <stdafx.h>
+#include <d3d9.h>
 
 export module Resolution;
 
@@ -96,6 +97,32 @@ void __stdcall GetRacingResolution(int* outWidth, int* outHeight)
     onResChange().executeAll(cachedWidth, cachedHeight);
 }
 
+// 0x5B9A60 fills the present parameters (0x86F870) for CreateDevice and every Reset. FullScreen_RefreshRateInHz (+0x30)
+// stays 0, the driver's default, which in exclusive fullscreen is often 60 Hz. The highest rate the adapter lists for the
+// chosen size goes in instead (only rates D3D itself lists, so CreateDevice / Reset never get one they refuse).
+SafetyHookInline shFillPresentParams = {};
+// After a failed Reset, 0x5D1C40 fills the parameters again (0x5D1D06, 0x5D1D69) and finally lowers the resolution.
+// Those calls keep the driver's default rate, so a refused rate never costs the chosen size.
+void __cdecl FillPresentParams(int width, int height)
+{
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    shFillPresentParams.unsafe_ccall(width, height);
+    auto* pp = reinterpret_cast<D3DPRESENT_PARAMETERS*>(0x86F870);
+    auto* d3d = *reinterpret_cast<IDirect3D9**>(0x870970);
+    const UINT adapter = *reinterpret_cast<const UINT*>(0x8709AC);
+    if (pp->Windowed || !d3d || (caller >= 0x5D1C40 && caller < 0x5D1E18)) return;
+    // the mode list takes display formats only
+    const D3DFORMAT fmt = pp->BackBufferFormat == D3DFMT_A8R8G8B8 ? D3DFMT_X8R8G8B8 : pp->BackBufferFormat == D3DFMT_A1R5G5B5 ? D3DFMT_X1R5G5B5 : pp->BackBufferFormat;
+    UINT best = 0;
+    for (UINT i = 0, n = d3d->GetAdapterModeCount(adapter, fmt); i < n; ++i)
+    {
+        D3DDISPLAYMODE m;
+        if (SUCCEEDED(d3d->EnumAdapterModes(adapter, fmt, i, &m)) && m.Width == pp->BackBufferWidth && m.Height == pp->BackBufferHeight)
+            best = (std::max)(best, m.RefreshRate);
+    }
+    pp->FullScreen_RefreshRateInHz = best;
+}
+
 SafetyHookInline shGetLocalizedString = {};
 char* __cdecl GetLocalizedString(int hash)
 {
@@ -173,6 +200,10 @@ LRESULT __stdcall WndProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
         break;
         case WM_SIZE:
         {
+            // Minimized (alt-tab out of fullscreen too): 0 x 0 would make the aspect ratio and the HUD scale NaN / infinite.
+            // The size that comes with the restore sets everything again.
+            if (wParam == SIZE_MINIMIZED || !LOWORD(lParam) || !HIWORD(lParam))
+                break;
             // In a window the picture size is the back buffer size, whatever the window's size
             // (fitted to the screen, RenderScale, dragged). D3D scales it into the window,
             // so the HUD and everything drawn in pixels follow the back buffer.
@@ -250,6 +281,13 @@ public:
             pattern = hook::pattern("A1 ? ? ? ? 83 F8 ? 0F 87 ? ? ? ? FF 24 85 ? ? ? ? 8B 44 24");
             shsub_5BF610 = safetyhook::create_inline(pattern.get_first(), GetRacingResolution);
 
+            // exclusive fullscreen only (a window mode needs a restart to leave; Windowed.ixx hooks the same function for RenderScale)
+            if (CIniReader(WSF_INI).ReadInteger("DISPLAY", "WindowedMode", 0) == 0)
+            {
+                pattern = hook::pattern("57 33 C0 B9 0E 00 00 00 BF ? ? ? ? F3 AB A1 ? ? ? ? 33 FF 3B C7 74 23");   // 0x5B9A60 present parameters
+                if (pattern.size() == 1) shFillPresentParams = safetyhook::create_inline(pattern.get_first(), FillPresentParams);
+            }
+
             pattern = hook::pattern("E8 ? ? ? ? 8B 4C 24 ? 83 C4 ? 50 51 E8 ? ? ? ? 8B 47");
             shGetLocalizedString = safetyhook::create_inline(injector::GetBranchDestination(pattern.get_first()).as_int(), GetLocalizedString);
 
@@ -310,7 +348,18 @@ public:
                             break;
                         }
                     }
-                    if (index == -1) index = 0; // Fallback to 0 if desktop resolution not in list
+                    // desktop size not in the list (custom resolution, odd scaling): the largest mode that fits the desktop,
+                    // else the largest mode, never the smallest
+                    for (int pass = 0; index == -1 && pass < 2; ++pass)
+                    {
+                        long long best = -1;
+                        for (size_t i = 0; i < ResList.size(); ++i)
+                        {
+                            const long long area = 1LL * ResList[i].width * ResList[i].height;
+                            if ((pass || (ResList[i].width <= deskW && ResList[i].height <= deskH)) && area > best) { best = area; index = (int)i; }
+                        }
+                    }
+                    if (index == -1) index = 0;
                 }
                 g_RacingResolution = index;
             });

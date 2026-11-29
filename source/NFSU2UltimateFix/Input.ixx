@@ -76,6 +76,8 @@ export bool InputNativeActive();
 export void InputInstall();                    // idempotent: Compat.ixx calls it before it decides its own path
 export const XINPUT_GAMEPAD& InputPad();       // this frame's pad state (dead zones applied)
 export bool InputPadConnected();
+export uint8_t InputKeyByName(const char* name);      // a key as in the controls file (VK_F6, H, ...), 0 = none
+export uint16_t InputPadButtonByName(const char* name);   // a pad button as in the controls file (XINPUT_GAMEPAD_...), 0 = none
 
 // The controls page (ControlsMenu.ixx): the vanilla keyboard / pad page's 18 rows, column 0 = pad, column 1 = keyboard.
 export int InputRowCount();                    // rows of the current page
@@ -89,6 +91,7 @@ export std::string InputBindingText(int row, int col);
 export void InputCaptureStart(int row, int col);   // the next button / key pressed becomes the binding
 export bool InputCaptureActive(int row, int col);
 export void InputResetBindings();
+export bool InputClearBinding(int row, int col);   // removes one binding; not on the menu page (it must stay usable)
 export void InputCaptureSetDoneFlag(int* flag);    // set to 0 when a capture ends (the page waits on it)
 
 namespace IN
@@ -680,8 +683,10 @@ namespace IN
         return 0;
     }
 
+    DWORD capEnded = 0;                        // when the last capture ended
     void CaptureEnd()
     {
+        capEnded = GetTickCount();
         capRow = -1;
         capArmed = false;
         if (capDone) *capDone = 0;
@@ -797,6 +802,8 @@ namespace IN
 }
 
 bool InputNativeActive() { return IN::bActive; }
+uint8_t InputKeyByName(const char* name) { return name && *name ? IN::KeyFromName(name) : 0; }
+uint16_t InputPadButtonByName(const char* name) { return name && *name ? uint16_t(ConvertXInputNameToBitmask(name)) : 0; }
 int InputRowCount() { return IN::RowCount(); }
 uint32_t InputRowName(int row) { return (row >= 0 && row < IN::RowCount()) ? IN::Rows()[row].name : 0; }
 const char* InputRowLabel(int row) { return (row >= 0 && row < IN::RowCount()) ? IN::Rows()[row].label : ""; }
@@ -830,6 +837,16 @@ void InputResetBindings()
     std::filesystem::remove(p, ec);
     IN::EnsureControlsFile();
     IN::LoadBindings();
+}
+bool InputClearBinding(int row, int col)
+{
+    if (row < 0 || row >= IN::RowCount() || IN::Rows() == IN::kMenu || IN::CaptureRunning()) return false;
+    if (GetTickCount() - IN::capEnded < 300) return false;   // X / C just captured as a binding: the same press must not clear it
+    if (col == 0) IN::WritePad(row, 0);
+    else if (!IN::Rows()[row].axis) IN::WriteKey(row, 0);
+    else return false;
+    IN::LoadBindings();
+    return true;
 }
 void InputInstall() { IN::Install(); }
 const XINPUT_GAMEPAD& InputPad() { return IN::pad; }

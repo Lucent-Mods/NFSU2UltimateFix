@@ -218,8 +218,8 @@ const char* ConvertXInputBitmaskToName(uint16_t in)
 }
 const char* unboundstr = "Unbound";
 
-const char* ControlsTextsXBOX[] = { "A", "B", "X", "Y", "LB", "RB", "View (Select)", "Menu (Start)", "Left stick", "Right stick", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Right stick X", "Right stick Y", "Right stick Left", "Right stick Right" ,"Right stick Up", "Right stick Down", "Left stick X", "Left stick Y", "Left stick Left", "Left stick Right", "Left stick Up", "Left stick Down", "LT", "RT"};
-const char* ControlsTextsPS[] = { "Cross", "Circle", "Square", "Triangle", "L1", "R1", "Share (Select)", "Options (Start)", "L3", "R3", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right", "Right stick X", "Right stick Y", "Right stick Left", "Right stick Right" ,"Right stick Up", "Right stick Down", "Left stick X", "Left stick Y", "Left stick Left", "Left stick Right", "Left stick Up", "Left stick Down", "L2", "R2" };
+const char* ControlsTextsXBOX[] = { "`XB_A`", "`XB_B`", "`XB_X`", "`XB_Y`", "`XB_LB`", "`XB_RB`", "`XB_VIEW`", "`XB_MENU`", "`XB_L3`", "`XB_R3`", "`XB_DUP`", "`XB_DDOWN`", "`XB_DLEFT`", "`XB_DRIGHT`", "`XB_RS` X", "`XB_RS` Y", "`XB_RS` Left", "`XB_RS` Right", "`XB_RS` Up", "`XB_RS` Down", "`XB_LS` X", "`XB_LS` Y", "`XB_LS` Left", "`XB_LS` Right", "`XB_LS` Up", "`XB_LS` Down", "`XB_LT`", "`XB_RT`" };
+const char* ControlsTextsPS[] = { "`PS_CROSS`", "`PS_CIRCLE`", "`PS_SQUARE`", "`PS_TRIANGLE`", "`PS_L1`", "`PS_R1`", "`PS_SHARE`", "`PS_OPTIONS`", "`PS_L3`", "`PS_R3`", "`PS_DUP`", "`PS_DDOWN`", "`PS_DLEFT`", "`PS_DRIGHT`", "`PS_RS` X", "`PS_RS` Y", "`PS_RS` Left", "`PS_RS` Right", "`PS_RS` Up", "`PS_RS` Down", "`PS_LS` X", "`PS_LS` Y", "`PS_LS` Left", "`PS_LS` Right", "`PS_LS` Up", "`PS_LS` Down", "`PS_L2`", "`PS_R2`" };
 const char* ControlsTextsPC[] = {
 unboundstr,
 "Left Mouse Button",

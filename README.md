@@ -10,6 +10,7 @@ It is one `.asi` file. The game files stay untouched.
 
 **Picture**
 - Widescreen and ultrawide: Hor+ field of view, HUD at the screen edges at any aspect ratio, HUD size and safe zone, three-monitor setups with the HUD on the middle screen.
+- One key (U by default) hides the whole race HUD for screenshots and videos.
 - SMAA anti-aliasing for the edges the game's MSAA misses (fences, palm trees).
 - Real anisotropic filtering, plus brightness and gamma that don't wash out the picture.
 - Render scale for window modes: render up to 2x and shrink with a filter for smoother edges.
@@ -25,10 +26,10 @@ It is one `.asi` file. The game files stay untouched.
 - Pick the monitor in the menu. Window modes switch at once.
 
 **Controls**
-- Built-in Xbox pad and keyboard support with rebinding in the game's own controls page (based on xan1242's NFSU-XtendedInput).
+- Built-in Xbox pad and keyboard support with rebinding in the game's own controls page, where X / C clears a binding (based on xan1242's NFSU-XtendedInput).
 - Rumble from what the car does: crashes, scrapes, landings, nitrous, spinning and locking wheels on the Xbox impulse triggers.
 - **DualSense** (PS5) over USB and Bluetooth: adaptive triggers with a pedal-like resistance, trigger vibration, light bar, PlayStation button names, optional gyro steering.
-- PlayStation or Xbox button names in the menus, picked by the device you use.
+- PlayStation or Xbox button icons in the menus, in the style of the console versions, picked by the device you use.
 
 **Camera**
 - Hood camera fixed to the car instead of floating behind it (after tnecul's NFSU2FixedHoodCam).
@@ -58,6 +59,8 @@ Most of it can be set in the game's own menus (Options > Display > Advanced, Opt
 2. Copy the `scripts` folder from the release into the game folder.
 3. Remove any older `NFSUnderground2.WidescreenFix.asi`. If one is still there, the mod warns you at start.
 
+**Recommended:** apply a 4 GB patch (Large Address Aware) to `SPEED2.EXE`. Without it the game can use only 2 GB of memory, which is the usual "out of memory" crash with HD texture or car mods. The mod writes a warning to its log when the patch is missing.
+
 Coming from the old WidescreenFix? Leave your `NFSUnderground2.WidescreenFix.ini` where it is for the first start. NFSU2UltimateFix takes your settings and key bindings over into its own files.
 
 **DualSense players:** turn Steam Input off for the game, and close DS4Windows or DualSenseX. Otherwise the controller shows up twice.
@@ -72,7 +75,7 @@ Coming from the old WidescreenFix? Leave your `NFSUnderground2.WidescreenFix.ini
 
 ## Building
 
-Visual Studio 2026 with the C++ desktop workload (toolset v145, latest C++ standard with modules). Open `NFSU2UltimateFix.vcxproj` and build **Release | Win32**. The output is `bin/NFSU2UltimateFix.asi`. The default INI and controls file are in `data/scripts`.
+Visual Studio 2026 with the C++ desktop workload (toolset v145, latest C++ standard with modules). Open `NFSU2UltimateFix.vcxproj` and build **Release | Win32**. The output is `bin/NFSU2UltimateFix.asi`. The default INI and controls file are in `data/scripts`. The button icons are drawn by `tools/build_button_icons.py` (Python with Pillow, rendered by Microsoft Edge), which writes `ButtonIconsData.h`.
 
 ## Credits
 

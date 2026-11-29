@@ -187,8 +187,6 @@ public:
 
             if (bWriteSettingsToFile)
             {
-                auto [DesktopResW, DesktopResH] = GetDesktopRes();
-
                 std::filesystem::path SettingsSavePath;
                 if (bUseCustomUserDir)
                 {

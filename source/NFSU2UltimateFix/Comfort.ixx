@@ -9,6 +9,7 @@ export module Comfort;
 
 import ComVars;
 import Diagnostics;
+import Input;
 
 // Comfort fixes.
 //
@@ -32,6 +33,11 @@ import Diagnostics;
 //     - In a pause the game silences only the left ones (0x47CF7B: focus pause, or paused for more than 1 s).
 //       The right ones (0x47D1EA) lack that test and keep rolling in the pause menu.
 //     - The same rule is applied to the right side (mid hook 0x47D1F0: eax = volume before the shift, ebp = pitch).
+//  4. HideHUDKey / HideHUDButton
+//     - Player::UpdateHud 0x600590 asks Player::DetermineHudFeatures 0x600090 which HUD parts to show (a 64-bit mask)
+//       and hands every change to FEngHud::SetHudFeatures, which hides and shows the widgets the game's own way.
+//     - While the HUD is switched off the mask is 0, so everything goes the way the game hides it in replays.
+//       Switching on again gives the game's mask back; nothing of the race logic changes.
 // Every site is found by pattern (SPEED2.EXE v1.2 US). A missing site switches off only that fix and logs it.
 
 export bool ComfortInRace();
@@ -100,6 +106,25 @@ namespace CF
         if (bHideCursorInRace && InRace()) return;
         reinterpret_cast<void(__cdecl*)(int, int)>(fnRenderCursor)(x, y);
     }
+
+    // ---------------------------------------------------------------- 4. HUD on / off
+    uintptr_t fnHudFeatures = 0;          // Player::DetermineHudFeatures 0x600090 (thiscall, 64-bit mask in edx:eax)
+    uint8_t hudKey = 0;
+    uint16_t hudButton = 0;
+    bool bHudHidden = false, hudKeyWas = false, hudButtonWas = false;
+
+    // the call at 0x600595 in Player::UpdateHud (once per frame and player, only in the world)
+    uint64_t __fastcall HudFeatures(void* player, void*)
+    {
+        const HWND game = hWnd;
+        const bool focus = game && GetForegroundWindow() == game;
+        const bool key = focus && hudKey && (GetAsyncKeyState(hudKey) & 0x8000);
+        const bool button = focus && hudButton && InputNativeActive() && (InputPad().wButtons & hudButton) == hudButton;
+        if ((key && !hudKeyWas) || (button && !hudButtonWas)) bHudHidden = !bHudHidden;   // on the press, not while held
+        hudKeyWas = key; hudButtonWas = button;
+        const uint64_t features = reinterpret_cast<uint64_t(__thiscall*)(void*)>(fnHudFeatures)(player);
+        return bHudHidden ? 0 : features;
+    }
 }
 
 bool ComfortInRace() { return CF::bHideCursorInRace && CF::InRace(); }
@@ -148,6 +173,20 @@ public:
                     notes += " HideCursorInRace";
                 }
                 else notes += " HideCursorInRace NOT FOUND";
+            }
+            // 4. HUD on / off by key or pad button
+            hudKey = InputKeyByName(iniReader.ReadString("HUD", "HideHUDKey", "U").c_str());
+            hudButton = InputPadButtonByName(iniReader.ReadString("HUD", "HideHUDButton", "").c_str());
+            if (hudKey || hudButton)
+            {
+                auto p = hook::pattern("53 56 57 8B F1 E8 ? ? ? ? 8B F8 3B BE 58 02 00 00 8B DA");                         // 0x600590, call at +5
+                if (p.size() == 1)
+                {
+                    fnHudFeatures = injector::GetBranchDestination(p.get_first(5)).as_int();                              // 0x600090 (or a plugin hooked earlier)
+                    injector::MakeCALL(p.get_first(5), HudFeatures, true);
+                    notes += " HideHUD";
+                }
+                else notes += " HideHUD NOT FOUND";
             }
             // 3. the right road-noise loops in the pause
             if (bPauseRoadNoiseFix)

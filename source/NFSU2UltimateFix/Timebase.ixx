@@ -43,6 +43,7 @@ export float TimebaseRefreshRate();
 //     - World::DoTimestep runs N x 5 ms per frame. 1/200 s is 9 ticks of the game's 1/1800 s grid and 20 units of
 //       WorldTimer's 1/4000 s grid, exact on both (unlike 1/240).
 //     - Up to 20 steps per frame, so the world keeps its speed down to 10 fps. Below that it slows down as vanilla does.
+//     - The cameras get the same frame time for their speed (motion blur), not the game's rounded RealTimeElapsed.
 //  4. Per-frame constants on real time: screen fades (push 1/30), road wetness, nitro blur ramp, light-streak decay.
 //     The particle step push 1/60 at 0x5D2C0D is left alone: its system (FrameEffects 0x835860) never gets an emitter,
 //     every emitter goes to WorldEffects.
@@ -509,7 +510,9 @@ namespace TB
     int lastLoop = -100;
     double acc = 0.0;
     bool stepped = false, wasFixed = false;
+    float camFrame = 0.0f;   // the real time the interpolated world moved on in this frame
     unsigned totalSteps = 0;
+    unsigned stepSerial = 0;   // counts every fixed step as it starts
 
     // Car: +0x50 render position, +0x60 centre of mass, +0x90 orientation, +0xD0 render matrix,
     //      +0x130 4 wheel matrices, +0x230 4 brake matrices, +0x28 movement mode (5 = NISMover)
@@ -874,6 +877,7 @@ namespace TB
             return;
         }
         const bool playing = ReplayPlaying();
+        camFrame = static_cast<float>(frame);
         if (!wasFixed) { ForgetCars(); ForgetAnims(); acc = kStep; wasFixed = true; }
 
         // Put the true state back, unless someone else set the car meanwhile (SamePose checks every written field).
@@ -907,6 +911,7 @@ namespace TB
             // every recorded step is (time, input); playback reads the packet of every step
             const bool joy = n == 0 || playing;
             const bool recording = !playing && ReplayRecording();
+            ++stepSerial;
             const float dt = StepOnce(world, joy, recording);
             reinterpret_cast<void(__cdecl*)()>(fnAdvanceWorldTime)();   // clocks per step; zeroes WorldTimeElapsed
             if (playing) { playDt = dt > 0.0001f && stepLength > 0.0001 ? stepLength : kStep; acc -= playDt; h = playDt; }
@@ -952,6 +957,28 @@ namespace TB
         }
     }
 
+    // Drift race: the current drift's points in the middle of the screen (SP_Drift_Point) show while a flag is set.
+    // The style points (World::DoTimestep -> StylePointsAccumulator::Update -> 0x4C8996) set it every step, the HUD
+    // (Player::UpdateHud -> 0x4C86A8) clears it every frame after drawing. With more frames than steps the frames in
+    // between found it cleared and hid the points, so they flickered. The HUD now keeps it while the last step set it.
+    unsigned driftSetStep = 0;
+    bool __cdecl DriftFlagKeep() { return wasFixed && driftSetStep == stepSerial; }
+    __declspec(naked) void DriftFlagClearStub()
+    {
+        __asm
+        {
+            pushad
+            call DriftFlagKeep
+            test al, al
+            popad
+            jnz keep
+            mov byte ptr [ebp + 0x20], 0     // what the 11 replaced bytes did (ebp = flag block)
+            mov dword ptr [ebp + 0x18], 0
+        keep:
+            ret
+        }
+    }
+
     // ---------------------------------------------------------------- NIS chase + camera
     // NISMover chase 0x5A44A0 (thiscall body; dt, &target, angleDeg, bool impulse; ret 0x10), called at 0x5AB4CA.
     // impulse = false: RigidBody::SetState with the dead-beat x/y velocity (z, pitch, roll stay the physics');
@@ -991,6 +1018,18 @@ namespace TB
         for (int j = 0; j < 3; ++j) m[12 + j] = -(p[0] * m[j] + p[1] * m[4 + j] + p[2] * m[8 + j]);   // view row 3 = -p R
         m[15] = 1.0f;
         memcpy(cam, m, 64); memcpy(cam + 0x40, p, 12);
+    }
+
+    // Camera::SetCameraMatrix 0x447280 (thiscall: matrix, dt) works out the camera's speed as its move / dt (cam +0x1E0,
+    // read by the motion blur 0x5CC460). The movers pass RealTimeElapsed, which the game rounds to 1/1800 s and carries
+    // the rest (0x57EC23). The interpolated cars move by the exact frame time, so at high fps the speed, and with it the
+    // blur strength, jumped by about 10 % from frame to frame. While the fixed step runs, dt is the frame time the world
+    // moved on. Callers that pass anything else keep it.
+    SafetyHookInline shSetCamera = {};
+    void __fastcall SetCameraHook(void* cam, void*, const void* matrix, float dt)
+    {
+        if (stepped && camFrame > 0.0f && dt == *reinterpret_cast<const float*>(0x865198)) dt = camFrame;   // RealTimeElapsed
+        shSetCamera.unsafe_thiscall(cam, matrix, dt);
     }
 
     // replaces the call of UpdateCameraMovers 0x44EFE0 at 0x581493 (whatever was there is called first)
@@ -1271,6 +1310,17 @@ public:
                 }
                 DiagNote("Timebase: replay slow motion + input modes per step %s, moving world blended %s", fnInputModes ? "on" : "NOT (other code)",
                          fnSetLocal && shServiceNodes ? "on" : "NOT (other code)");
+
+                // drift points: cleared by the HUD only after a step that did not set them again
+                auto driftSet = hook::pattern("88 46 48 C6 46 40 01 89 5E 38 83 7F 14 04");                   // 0x4C8993
+                auto driftClear = hook::pattern("EB 0B C6 45 20 00 C7 45 18 00 00 00 00 83 7B 14 03");      // 0x4C86A6
+                if (driftSet.size() == 1 && driftClear.size() == 1)
+                {
+                    static auto DriftSetHook = safetyhook::create_mid(driftSet.get_first(3), [](SafetyHookContext&) { driftSetStep = stepSerial; });   // 0x4C8996
+                    injector::MakeCALL(driftClear.get_first(2), DriftFlagClearStub, true);                    // 0x4C86A8
+                    injector::MakeNOP(driftClear.get_first(7), 6, true);
+                }
+                DiagNote("Timebase: drift points kept between steps %s", driftSet.size() == 1 && driftClear.size() == 1 ? "on" : "NOT (other code)");
             }
 
             // replays with XtendedInput steer by the recording; recording buffer 8 MB. Optional sites: one another plugin
@@ -1310,6 +1360,9 @@ public:
             pattern = hook::pattern("E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 0B");                        // 0x581493 camera movers
             fnCameraMovers = injector::GetBranchDestination(pattern.get_first()).as_int();           // 0x44EFE0 (or a plugin hooked earlier)
             injector::MakeCALL(pattern.get_first(), CameraMoversHook, true);
+            pattern = hook::pattern("55 8B EC 83 E4 F0 81 EC A4 00 00 00 A1 ? ? ? ? 85 C0 53 56 57 8B D9 0F 85");   // 0x447280 SetCameraMatrix
+            if (pattern.size() == 1) shSetCamera = safetyhook::create_inline(pattern.get_first(), SetCameraHook);
+            else DiagNote("Timebase: camera speed for the motion blur NOT FOUND");
 
             // ---- vanilla rain at high fps: the gate threshold (0x7A8734) and the simulation call (0x61F3D8) ----
             if (bHighFPSRain)
