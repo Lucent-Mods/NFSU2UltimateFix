@@ -87,7 +87,8 @@ export float TimebaseRefreshRate();
 //       Scaling the strength does not help, because a burst spawns its first particle per call.
 //       So Car::TriggerEffect (0x61FB00), called from there, lets each emitter (car, effect, wheel) through 60 times per
 //       second of world time. Exceptions: the bottom-out sparks (effect 5, call 0x5F5DA6), a one-shot from the step's
-//       impulse sum against a threshold, and the nitrous flames (effects 10 / 13), which need every step to stay continuous.
+//       impulse sum against a threshold, and the nitrous flames (effects 10 / 13): with the fixed step they burst once per
+//       frame at the drawn pose, and all particles move once per frame (ParticlesPerFrame), as without the fixed step.
 //     - 200 Hz rules: things that act once per world step with constants made for 60 steps per second get
 //       k = min(1, 60 x step time) (1 at 60 fps and below):
 //       - Camera shake: World::DoTimestep (call 0x60A144) gives MaybeCameraShake (0x572E50) the car's acceleration of the step
@@ -118,7 +119,8 @@ export float TimebaseRefreshRate();
 //     - UncappedLoading = 1 skips limiter and pacing while GameFlow is neither front end nor world (3 / 6),
 //       or while the in-world loading screen is up (RaceCoordinator state 1). In-game V-Sync still applies.
 // 13. FrameStats ([DIAGNOSTICS] FrameStats = 1, a support tool, default off)
-//     - Every 10 s in the world NFSU2UltimateFix.frames.log gets one line: average fps and 1 % / 0.1 % lows
+//     - Every second in the world NFSU2UltimateFix.frames.log gets one line (average fps and 1 % / 0.1 % lows) and then
+//       one line per frame (interval, work, waits, Present, world steps, car blend; long frames marked "<")
 //       (as NVIDIA FrameView: fps at the 99th / 99.9th percentile frame time, Present to Present).
 //     - Also: how many frames took longer than 1.5 refresh intervals (and how many of those about two), and where the time
 //       went for them and for all frames: loop work (loop front -> Present), wait at the loop front, wait before Present,
@@ -403,8 +405,11 @@ namespace TB
     // ---------------------------------------------------------------- part 13: frame statistics
     bool bFrameStats = false;
     int* pVSync = nullptr;                // 0x870D24 the game's V-Sync option
-    struct FsFrame { float interval, work, front, pwait, call; };
+    struct FsFrame { float interval, work, front, pwait, call; double at; int steps; float blend; };
     std::vector<FsFrame> fsFrames;
+    int fsSteps = 0;                      // world steps of the current frame (WorldStep)
+    float fsBlend = 0.0f;                 // the cars' blend factor of the current frame
+    LONGLONG fsStart = 0;
     LONGLONG fsLoop = 0, fsFrontWait = 0, fsPresentAt = 0, fsCallAt = 0, fsPresentWait = 0, fsLastCall = 0, fsWindow = 0;
     bool fsFresh = false;
     std::filesystem::path fsPath;
@@ -412,7 +417,7 @@ namespace TB
     bool Loading();
     void FsWrite(LONGLONG now)
     {
-        if (fsFrames.size() < 50) { fsFrames.clear(); fsWindow = now; return; }
+        if (fsFrames.size() < 10) { fsFrames.clear(); fsWindow = now; return; }
         const float hz = TimebaseRefreshRate(), refreshMs = 1000.0f / hz;
         std::vector<float> iv; iv.reserve(fsFrames.size());
         double sum = 0.0;
@@ -439,6 +444,10 @@ namespace TB
                         " | those: work %.2f, front wait %.2f, present wait %.2f, Present %.2f ms | all: work %.2f, front %.2f, present wait %.2f, Present %.2f ms\n",
                     static_cast<unsigned>(fsFrames.size()), 1000.0 * n / sum, 1000.0 / pct(0.99), 1000.0 / pct(0.999), refreshMs * 1.5f, longN, 100.0 * longN / n, twoN,
                     lw / ln, lf / ln, lp / ln, lc / ln, aw / n, af / n, ap / n, ac / n);
+            // every frame: time, interval, work, waits and Present (ms), world steps, the cars' blend
+            for (const auto& f : fsFrames)
+                fprintf(fp, "  %10.4f s  %7.2f  work %6.2f  front %6.2f  pwait %6.2f  present %6.2f  steps %d  blend %.2f%s\n",
+                        f.at, f.interval, f.work, f.front, f.pwait, f.call, f.steps, f.blend, f.interval > refreshMs * 1.5f ? "  <" : "");
             fclose(fp);
         }
         fsFrames.clear(); fsWindow = now;
@@ -459,11 +468,15 @@ namespace TB
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         const bool sample = fsFresh && fsLoop && fsLastCall && !Loading() && pGameFlowState && *pGameFlowState == 6;
         if (sample)
-            fsFrames.push_back({ Ms(fsCallAt - fsLastCall), Ms(fsPresentAt - fsLoop), Ms(fsFrontWait), Ms(fsPresentWait), Ms(now.QuadPart - fsCallAt) });
+        {
+            if (!fsStart) fsStart = fsCallAt;
+            fsFrames.push_back({ Ms(fsCallAt - fsLastCall), Ms(fsPresentAt - fsLoop), Ms(fsFrontWait), Ms(fsPresentWait), Ms(now.QuadPart - fsCallAt),
+                                 double(fsCallAt - fsStart) / double(freq.QuadPart), fsSteps, fsBlend });
+        }
         if (fsFresh) fsLastCall = fsCallAt;
         fsFresh = false;
         if (!fsWindow) fsWindow = now.QuadPart;
-        if (now.QuadPart - fsWindow > freq.QuadPart * 10) FsWrite(now.QuadPart);
+        if (now.QuadPart - fsWindow > freq.QuadPart) FsWrite(now.QuadPart);
     }
 
     bool Loading()
@@ -860,6 +873,35 @@ namespace TB
     }
 
 
+    // Nitrous flames and particles per frame, as without the fixed step
+    //  - Per step, a frame would get several flame bursts at the step poses and several particle updates, while the car
+    //    is drawn blended between the steps. At low frame rates the flames flicker.
+    //  - The steps only note the flame requests (TriggerEffectHook) and skip the particle update (ParticleStepHook).
+    //  - After the steps and the car blend, the particles move by the frame's time. Then the flames burst once at the
+    //    drawn pose.
+    struct FlameCall { uintptr_t car; int effect; float strength; int pos; int a4; };
+    std::vector<FlameCall> flames;
+    SafetyHookInline shTriggerEffect = {};
+    uintptr_t fnParticleStep = 0, pWorldEffects = 0;
+    void NoteFlame(uintptr_t car, int effect, float strength, int pos, int a4)
+    {
+        for (FlameCall& f : flames)
+            if (f.car == car && f.effect == effect && f.pos == pos) { f.strength = strength; f.a4 = a4; return; }
+        flames.push_back({ car, effect, strength, pos, a4 });
+    }
+    // replaces the call of AcidEffectSystem::DoTimeStep 0x492E10 at 0x60A181 (thiscall, dt): skipped inside the fixed steps
+    void __fastcall ParticleStepHook(void* fx, void*, float dt)
+    {
+        if (inSteps) return;
+        reinterpret_cast<void(__thiscall*)(void*, float)>(fnParticleStep)(fx, dt);
+    }
+    void ParticlesPerFrame(float dt)   // existing particles move first, so the new burst starts at the drawn exhaust
+    {
+        if (dt > 0.0f) reinterpret_cast<void(__thiscall*)(void*, float)>(fnParticleStep)(reinterpret_cast<void*>(pWorldEffects), dt);
+        for (const FlameCall& f : flames) shTriggerEffect.unsafe_thiscall<uintptr_t>(f.car, f.effect, f.strength, f.pos, f.a4);
+        flames.clear();
+    }
+
     // replaces MainLoop 0x5813C4..0x58141B (GetTimestep -> GameSpeed -> GenerateJoyEvents -> DoTimestep -> ReplayManager)
     void __cdecl WorldStep()
     {
@@ -937,9 +979,12 @@ namespace TB
         // step: the current one)
         const float scale = frameUnscaled > 0.0 ? static_cast<float>(frameScaled / frameUnscaled) : *reinterpret_cast<const float*>(static_cast<const uint8_t*>(world) + 0x108);
         At<float>(pWorldTimeElapsed) = static_cast<float>(frame * rate) * At<float>(pGameSpeed) * scale;
+        if (fnParticleStep) ParticlesPerFrame(At<float>(pWorldTimeElapsed));   // the cars hold the drawn pose here
         At<int>(pNeedPrepare) = 0;
         stepped = true;
         totalSteps += n;
+        fsSteps = n;
+        fsBlend = t;
     }
 
     // the main loop's own AdvanceWorldTime call (0x5814EA): after the fix's steps it only zeroes the elapsed time
@@ -1067,13 +1112,13 @@ namespace TB
     struct EffectSlot { uintptr_t car; int effect; int pos; float acc; };
     EffectSlot effectSlots[64] = {};
     unsigned effectNext = 0;
-    SafetyHookInline shTriggerEffect = {};
     uintptr_t __fastcall TriggerEffectHook(uintptr_t car, void* edx, int effect, float strength, int pos, int a4)
     {
         const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
-        // The nitrous flames (effects 10 and 13, 0x5F5F4A / 0x5F5FF4 / 0x5F60B0) stay at one burst per step: thinned to 60
-        // per second they left gaps of almost a metre at speed and looked choppy.
-        if (ret >= terrainFxLo && ret < terrainFxHi && ret != bottomOutRet && effect != 10 && effect != 13)
+        const bool terrain = ret >= terrainFxLo && ret < terrainFxHi;
+        // the nitrous flames (effects 10 and 13, 0x5F5F4A / 0x5F5FF4 / 0x5F602D / 0x5F60B0): once per frame (ParticlesPerFrame)
+        if (terrain && inSteps && fnParticleStep && (effect == 10 || effect == 13)) { NoteFlame(car, effect, strength, pos, a4); return 0; }
+        if (terrain && ret != bottomOutRet && effect != 10 && effect != 13)
         {
             EffectSlot* s = nullptr;
             for (EffectSlot& e : effectSlots)
@@ -1301,6 +1346,15 @@ public:
                 // the game's own determinism check (0x5FA7EB) stays on: playback matches the recording step for step
                 shHandleSnapshot = safetyhook::create_inline(hook::get_pattern("56 8B 74 24 08 57 8D 46 08 8B F9 68 ? ? ? ? 50 89 B7 A0 00 00 00 E8"), HandleSnapshotHook);   // 0x57BFE0
                 DiagNote("Timebase: replays recorded and played back through the fixed step (snapshot hook %s)", shHandleSnapshot ? "on" : "FAILED");
+
+                // nitrous flames and particles once per frame (ParticlesPerFrame)
+                if (auto step = hook::pattern("8B 4D 08 51 B9 ? ? ? ? E8 ? ? ? ? 8B 46 10 85 C0"); step.size() == 1)     // 0x60A178
+                {
+                    pWorldEffects = *step.get_first<uint32_t>(5);                                                          // 0x8357E0
+                    fnParticleStep = injector::GetBranchDestination(step.get_first(9)).as_int();                              // 0x492E10
+                    injector::MakeCALL(step.get_first(9), ParticleStepHook, true);                                             // 0x60A181
+                }
+                DiagNote("Timebase: flames and particles per frame %s", fnParticleStep ? "on" : "NOT FOUND");
 
                 // part 15: the input modes per step, the replay menu slow motion, the moving world blended between the steps
                 auto modes = hook::pattern("E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 05 E8");                       // 0x5812C1

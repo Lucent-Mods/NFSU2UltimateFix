@@ -16,6 +16,7 @@ It is one `.asi` file. The game files stay untouched.
 - Render scale for window modes: render up to 2x and shrink with a filter for smoother edges.
 - Full colour range for the game's videos, and optional MP4 replacements for them.
 - Built-in support for HD texture packs: sharp HD fonts, cursor and HUD bars at the right size, optional 16:9 splash screens and one shared neon / shadow texture for all cars.
+- Custom fonts from the `CustomFonts` folder, as in xan1242's NFS_CustomFont: its HD font packs work without NFS_CustomFont.asi.
 
 **Frame rate**
 - A fixed 200 Hz simulation: the car drives the same at 60, 144 or 240 FPS, cutscenes run smooth and uncapped.
@@ -70,7 +71,7 @@ Coming from the old WidescreenFix? Leave your `NFSUnderground2.WidescreenFix.ini
 
 - Runs alongside NFSU2 ExtraOptions.
 - Do not use it together with another WidescreenFix or a separate high-FPS audio fix. The mod tells you at start if it finds one.
-- If NFSU_XtendedInput.asi, NFSU2FixedHoodCam.asi or NFSU2HDContentSupport.asi is installed, the matching part of this mod stays off and leaves it to them. NFSU2HDContentSupport is no longer needed.
+- If NFSU_XtendedInput.asi, NFSU2FixedHoodCam.asi, NFSU2HDContentSupport.asi or NFS_CustomFont.asi is installed, the matching part of this mod stays off and leaves it to them. NFSU2HDContentSupport and NFS_CustomFont are no longer needed.
 - Bayview Forever brings its own surround sound. With it installed, the Audio Mode option here stays at mono / stereo.
 - Do not install DSOAL. The game doesn't use EAX, and DSOAL mixes down the 5.1 output.
 
@@ -83,7 +84,7 @@ Visual Studio 2026 with the C++ desktop workload (toolset v145, latest C++ stand
 This mod would not exist without:
 
 - **ThirteenAG** for the WidescreenFixesPack, the base of this mod, and the Ultimate ASI Loader.
-- **xan1242** for NFSU-XtendedInput, which the controller support is built on.
+- **xan1242** for NFSU-XtendedInput, which the controller support is built on, and NFS_CustomFont, which the custom font support is built on.
 - **tnecul** for NFSU2FixedHoodCam and the idea behind the fixed hood camera.
 - **cleone12** for the Bayview Forever notes on the game's cut surround sound.
 - **Aero_** for NFSHDContentSupport, which showed where HD texture packs need help.

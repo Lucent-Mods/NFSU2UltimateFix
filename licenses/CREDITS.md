@@ -8,6 +8,7 @@ NFSU2UltimateFix stands on other people's work. This folder holds the license of
 |---|---|---|---|
 | [WidescreenFixesPack](https://github.com/ThirteenAG/WidescreenFixesPack) | ThirteenAG | The NFSU2 WidescreenFix this mod grew out of: widescreen, HUD and FOV fixes, windowed mode, registry/settings wrapper, the plugin framework | MIT, `WidescreenFixesPack-ThirteenAG.txt` |
 | [NFSU-XtendedInput](https://github.com/xan1242/NFSU-XtendedInput) | xan1242 (Lovro Pleše) | The built-in pad and keyboard support and its bindings format | MIT, `NFSU-XtendedInput-xan1242.txt` |
+| [NFS_CustomFont](https://github.com/xan1242/NFS_CustomFont) | xan1242 (Lovro Pleše) | Loading fonts from the CustomFonts folder and scaling them to the game's size: the method, the game's call sites and the scale files | MIT, `NFS_CustomFont-xan1242.txt` |
 | [NFSU2FixedHoodCam](https://github.com/tnecul/NFSU2FixedHoodCam) | tnecul | The idea and method of the hood camera fixed to the car, and the engine sound centring | CC0 1.0 (public domain) |
 | [SMAA](https://www.iryoku.com/smaa/) | Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez | The SMAA anti-aliasing shader and its lookup textures | MIT-style, `SMAA.txt` |
 

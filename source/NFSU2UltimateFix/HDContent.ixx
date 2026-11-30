@@ -15,6 +15,7 @@ import Diagnostics;
 //  1. Font glyphs (glyph quad 0x51BFC0): the glyph rectangles are in pixels of the original font texture
 //     and are divided by the texture's width / height (TextureInfo +0x44 / +0x46). ButtonIcons.ixx's glyph hook
 //     hands HDFontSize the font and draws with the glyphs' own unit while the glyph is built.
+//     Fonts with glyph data made for their own texture (CustomFonts\, CustomFont.ixx) count in that texture's pixels.
 //  2. The mouse cursor sprite (sized at 0x50B6A4, drawn by the call at 0x50B77E) is drawn as large as its texture.
 //  3. HUD bars (HudElement::SetHorizontalBarValue 0x4C67F0 / SetVerticalBarValue 0x4C66F0) take their length
 //     from the texture's width / height.
@@ -93,7 +94,7 @@ namespace HD
     struct FontUnits { uint32_t name; Units u; };
     std::map<const uint8_t*, FontUnits> fontUnits;   // HD font textures and the unit their glyphs are drawn with
     uint8_t* insetInfo = nullptr; uint32_t insetSize = 0;
-    Units GlyphUnits(const uint8_t* font, uint32_t name, int16_t w, int16_t h)
+    Units GlyphUnits(const uint8_t* font, uint32_t name, int16_t w, int16_t h, int16_t tw, int16_t th)
     {
         static std::map<std::pair<const uint8_t*, uint32_t>, Units> extent;   // per font data and texture: the glyphs' right / bottom edge
         const uint8_t* rf = *reinterpret_cast<const uint8_t* const*>(font + 0x0C);
@@ -112,6 +113,9 @@ namespace HD
             }
             it->second = { int16_t(std::min(r, 0x4000)), int16_t(std::min(b, 0x4000)) };
         }
+        // Glyph data made for the texture itself fits inside it and fills more than half of it: the texture is the unit.
+        // Such fonts need not keep the original's aspect (CONDUITMDITC_TT14I: 256 x 128 -> 1024 x 1024).
+        if (it->second.w <= tw + 2 && it->second.h <= th + 2 && (it->second.w * 2 > tw || it->second.h * 2 > th)) return { tw, th };
         // Own glyph data is laid out on the original grid times a power of two, the same factor for width and height
         // (FONT_ARIAL: 256 x 256 -> 1024 x 1024, whatever the texture's own size). Up to two pixels past the edge do not count.
         int k = 1;
@@ -130,7 +134,7 @@ export bool HDFontSize(const uint8_t* font, uint8_t* ti, uint32_t& saved)
     if (!s) return false;                                                    // a font the game does not ship: its glyphs fit its texture
     const int16_t tw = *reinterpret_cast<const int16_t*>(ti + 0x44), th = *reinterpret_cast<const int16_t*>(ti + 0x46);
     if (tw == s->w && th == s->h) return false;                              // the game's own texture: as the game draws it (some glyphs reach a pixel past the edge)
-    const HD::Units u = HD::GlyphUnits(font, name, s->w, s->h);
+    const HD::Units u = HD::GlyphUnits(font, name, s->w, s->h, tw, th);
     if (u.w == tw && u.h == th) return false;
     HD::fontUnits[ti] = { name, u };                                         // for the half-texel inset when the glyphs are drawn
     saved = *reinterpret_cast<uint32_t*>(ti + 0x44);

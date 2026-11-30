@@ -232,6 +232,14 @@ export std::pair<int, int> GetRes()
     return { cachedWidth, cachedHeight };
 }
 
+// the picture size picked in the options (once the game has read its settings)
+export std::pair<int, int> GetChosenRes()
+{
+    int w = 0, h = 0;
+    GetResolution(&w, &h);
+    return { w, h };
+}
+
 export float GetAspectRatio()
 {
     auto [Width, Height] = GetRes();

@@ -37,6 +37,7 @@ HUDSafeZone = 0                          ; Moves the race HUD inward from the sc
 FEScale = 1.00                           ; Size of the menus (1.00 = the game's, 0.92 = as on the Xbox)
 AutoFitFE = 0                            ; 1 = shrinks the 16:9 menus to fit screens narrower than 16:9
 WidescreenSplash = 0                     ; 1 = full-screen menu pictures (640 x 480) are shown 16:9, for HD splash screen packs. The game's own 4:3 pictures would be stretched
+CustomFonts = 1                          ; Loads the fonts in the CustomFonts folder (NFS_CustomFont HD font packs) in place of the game's. NFS_CustomFont.asi is not needed. 0 = off
 DisableCutsceneBorders = 1               ; Removes the black bars at the top and bottom in cutscenes
 HideCursorInRace = 1                     ; Hides the mouse cursor while racing. The menus keep it
 HideHUDKey = U                           ; Key that hides / shows the whole race HUD, for screenshots and videos (as in the controls file: U, VK_HOME, ...). Empty = none
@@ -155,5 +156,5 @@ CrashDump = 0                            ; On a crash also writes NFSU2UltimateF
 HangWatch = 1                            ; If the game freezes for 3 s while in front, writes NFSU2UltimateFix.hang.log (for support)
 ConflictWarning = 1                      ; Warns once at start when another plugin does the same job (e.g. an older WidescreenFix)
 UpdateIni = 0                            ; Adds options missing in this file (after an update) with their defaults. Your values stay
-FrameStats = 0                           ; For support: every 10 s in a race NFSU2UltimateFix.frames.log gets a line with fps, 1 % / 0.1 % lows and where long frames spent their time
+FrameStats = 0                           ; For support: in a race NFSU2UltimateFix.frames.log gets a line per second (fps, 1 % / 0.1 % lows) and a line per frame (frame time, waits, steps, car blend). The file grows fast
 )INI";
