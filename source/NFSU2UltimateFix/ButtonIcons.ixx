@@ -8,6 +8,7 @@ export module ButtonIcons;
 
 import ComVars;
 import Diagnostics;
+import HDContent;
 
 // Button icons in the front-end text
 //  - Texts name an icon as a token between backticks, for example "`XB_A` Continue" (names in ButtonIconsData.h).
@@ -237,6 +238,7 @@ namespace BI
             memcpy(f.info, fontInfo, sizeof(f.info));
             memset(f.plat, 0, sizeof(f.plat));
             *reinterpret_cast<uint8_t**>(f.info) = f.plat;
+            *reinterpret_cast<uint32_t*>(f.info + 0x24) = TexHash("ULTIMATEFIX_BUTTONICONS");   // own name: code that checks the font's name (HD font size) leaves the icons alone
             *reinterpret_cast<int16_t*>(f.info + 0x44) = int16_t(kIconAtlasW);
             *reinterpret_cast<int16_t*>(f.info + 0x46) = int16_t(kIconAtlasH);
         }
@@ -248,7 +250,15 @@ namespace BI
     int __fastcall Quad(uint8_t* font, void*, const Glyph* glyph, float x, float y, const uint32_t* colors, uint8_t* ro, int a7, int depth)
     {
         if (glyph->x != 0xFFFF || glyph->y >= kCount || glyph->code != kFirst + glyph->y)
-            return shQuad.unsafe_thiscall<int>(font, glyph, x, y, colors, ro, a7, depth);
+        {
+            // an HD font texture: the glyph is measured against the original texture size (HDContent.ixx)
+            uint8_t* ti = *reinterpret_cast<uint8_t**>(font + 8);
+            uint32_t saved = 0;
+            const bool hd = HDFontSize(font, ti, saved);
+            const int poly = shQuad.unsafe_thiscall<int>(font, glyph, x, y, colors, ro, a7, depth);
+            if (hd) HDFontSizeRestore(ti, saved);
+            return poly;
+        }
         void* tex = AtlasTexture(*reinterpret_cast<const uint8_t**>(font + 8));
         if (!tex) return 0;
         const ButtonIconDef& d = kButtonIcons[glyph->y];
@@ -276,7 +286,7 @@ public:
         {
             using namespace BI;
             auto render = hook::pattern("83 EC 38 53 55 56 8B 74 24 50 DB 46 70 8B 5E 6C 57 8B F9 D8 4F 2C");   // 0x51C110
-            auto quad = hook::pattern("83 EC 1C 8B 54 24 20 0F B7 42 04 56 8B 71 08 57 0F BF 7E 44");          // 0x51BFC0
+            auto quad = hook::pattern("83 EC 1C 8B 54 24 20 0F B7 42 04 56 8B 71 08 57");                      // 0x51BFC0 (ends before +0x10, which HD font plugins patch)
             auto search = hook::pattern("55 8B EC 8B 55 10 85 D2 53 56 57 74 29 8B 7D 14");                    // 0x6F45B0
             auto lineW = hook::pattern("83 EC 14 57 8B 7C 24 1C 85 FF 89 4C 24 04 75 0D");                     // 0x50BCE0
             auto textW = hook::pattern("56 8B 74 24 08 57 6A 00 6A 00 6A 00 56 8B F9 E8");                     // 0x50BEC0

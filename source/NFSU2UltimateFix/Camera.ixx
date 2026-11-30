@@ -317,7 +317,8 @@ namespace FOV
             float kmh = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) * 3.6f;
             if (!(kmh < 1000.0f)) kmh = 0.0f;                                // NaN / teleport
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const float dt = last.QuadPart ? std::min(float(now.QuadPart - last.QuadPart) / float(qpf.QuadPart), 0.1f) : 0.0f;
+            // paused: everything holds (dip, shake, widening), so the picture stands still behind the pause menu
+            const float dt = last.QuadPart && !GameFlowManager::IsPaused() ? std::min(float(now.QuadPart - last.QuadPart) / float(qpf.QuadPart), 0.1f) : 0.0f;
             last = now;
             // dynamic FOV
             const float target = 1.0f + (dynOn && c && c->dyn ? c->widen / 100.0f * std::min(kmh / fullSpeed, 1.0f) : 0.0f);
@@ -342,7 +343,8 @@ namespace FOV
             const float* pos = reinterpret_cast<const float*>(cam + 0x40);
             const bool frozen = kmh > 2.0f && pos[0] == lastPos[0] && pos[1] == lastPos[1] && pos[2] == lastPos[2];
             lastPos[0] = pos[0]; lastPos[1] = pos[1]; lastPos[2] = pos[2];
-            if (!shakeOn || !c || !c->shake || frozen) shakeAmp = 0.0f;
+            if (dt == 0.0f && shakeAmp > 0.0f && shakeOn) {}               // paused: keep the last offset instead of snapping back
+            else if (!shakeOn || !c || !c->shake || frozen) shakeAmp = 0.0f;
             else
             {
                 shakeTime += dt;

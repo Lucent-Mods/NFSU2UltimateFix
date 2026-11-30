@@ -86,8 +86,8 @@ export float TimebaseRefreshRate();
 //       strengths meant for 60 steps per second, so the 200 Hz step makes ~3.3x the particles.
 //       Scaling the strength does not help, because a burst spawns its first particle per call.
 //       So Car::TriggerEffect (0x61FB00), called from there, lets each emitter (car, effect, wheel) through 60 times per
-//       second of world time. Exception: the bottom-out sparks (effect 5, call 0x5F5DA6), a one-shot from the step's
-//       impulse sum against a threshold.
+//       second of world time. Exceptions: the bottom-out sparks (effect 5, call 0x5F5DA6), a one-shot from the step's
+//       impulse sum against a threshold, and the nitrous flames (effects 10 / 13), which need every step to stay continuous.
 //     - 200 Hz rules: things that act once per world step with constants made for 60 steps per second get
 //       k = min(1, 60 x step time) (1 at 60 fps and below):
 //       - Camera shake: World::DoTimestep (call 0x60A144) gives MaybeCameraShake (0x572E50) the car's acceleration of the step
@@ -177,6 +177,8 @@ namespace TB
     float* pWetDry = nullptr;           // [0x7A67C4] 0.0015 per frame
     float* pNitroUp = nullptr;          // [0x7FF7C0] 0.2 per frame
     float* pNitroDown = nullptr;        // [0x7FF7C4] 0.1 per frame
+    float* pBlurRamp = nullptr;         // [0x870900] the motion blur ramp those two move
+    float blurRampPrev = 0.0f;
 
     template <class T> T& At(uintptr_t a) { return *reinterpret_cast<T*>(a); }
 
@@ -1069,7 +1071,9 @@ namespace TB
     uintptr_t __fastcall TriggerEffectHook(uintptr_t car, void* edx, int effect, float strength, int pos, int a4)
     {
         const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
-        if (ret >= terrainFxLo && ret < terrainFxHi && ret != bottomOutRet)
+        // The nitrous flames (effects 10 and 13, 0x5F5F4A / 0x5F5FF4 / 0x5F60B0) stay at one burst per step: thinned to 60
+        // per second they left gaps of almost a metre at speed and looked choppy.
+        if (ret >= terrainFxLo && ret < terrainFxHi && ret != bottomOutRet && effect != 10 && effect != 13)
         {
             EffectSlot* s = nullptr;
             for (EffectSlot& e : effectSlots)
@@ -1245,6 +1249,19 @@ public:
             ptr = hook::get_pattern<uint8_t>("D9 05 ? ? ? ? D8 05 ? ? ? ? EB 0C D9 05 ? ? ? ? D8 25 ? ? ? ? D9 1D");           // 0x5CC4C5 nitro blur
             pNitroUp = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 2));
             pNitroDown = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 22));
+            // The ramp moves [0x870900] toward its target (0 or 1) by the step until it is within 1/255. The game's
+            // 0.2 / 0.1 land on the target exactly; per-frame steps do not, so the value jumped over it and back every
+            // frame, and the motion blur went on and off while standing still. A step that crosses the target ends on it.
+            pBlurRamp = *reinterpret_cast<float**>(ptr + 8);                                                                    // 0x870900
+            if (*reinterpret_cast<const uint16_t*>(ptr - 0x30) == 0x05D9 && *reinterpret_cast<const uint16_t*>(ptr + 0x20) == 0x81D9)   // 0x5CC495 fld [0x870900], 0x5CC4E5 fld [ecx+0x1E8]
+            {
+                static auto RampBefore = safetyhook::create_mid(ptr - 0x30, [](SafetyHookContext&) { TB::blurRampPrev = *TB::pBlurRamp; });
+                static auto RampAfter = safetyhook::create_mid(ptr + 0x20, [](SafetyHookContext& regs)
+                {
+                    const float target = *reinterpret_cast<const float*>(regs.esp + 4);                                // 0 or 1
+                    if ((TB::blurRampPrev - target) * (*TB::pBlurRamp - target) < 0.0f) *TB::pBlurRamp = target;
+                });
+            }
 
             // ---- fixed step: MainLoop 0x5813C4..0x58141B ----
             auto blk = hook::get_pattern<uint8_t>("8B 0D ? ? ? ? E8 ? ? ? ? 51 B9 ? ? ? ? D9 1C 24 E8 ? ? ? ? D9 54 24 14 D9 1D ? ? ? ? 89 1D ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 8B 44 24 14 8B 0D ? ? ? ? 50 E8 ? ? ? ? 8B 0D ? ? ? ? 88 5C 24 0C E8 ? ? ? ? EB");

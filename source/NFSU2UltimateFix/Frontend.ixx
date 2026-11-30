@@ -182,6 +182,7 @@ namespace HUDL
         auto set = [](const char* n, int ax, int ay) { overrides[HashUpper(n)] = static_cast<int16_t>((ax << 8) | (ay & 0xFF)); };
         set("WrongWayImage", -1, 1); set("GPS_Search_Group", -1, 1);                                   // on / at the minimap
         set("BestTimeCounter", 1, -1); set("Leader_bottom", 1, -1);                                    // the leaderboard, top right
+        set("Cash_Bank", 1, -1);                                                                        // "Bank Reward: n": its Cash_Animate script plays it at (283, -163), under the bank
         set("SP_Trick_Type", 1, 1); set("SP_Trick_Point", 1, 1); set("SlowMessage", 1, 1);           // texts at the tachometer / N2O
         // The drift HUD's multiplier group (X2 .. X5, "Gain X with") sits at y -66, but its texts are drawn about 85 units higher,
         // between Best and Total in the top left corner. It has no name in the package, only this hash.

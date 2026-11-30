@@ -25,6 +25,9 @@ FixFOV = 1                               ; Hor+ field of view: the same vertical
 FOVScaling = 1                           ; Correct proportions in the race views (round is round). The game's own projection draws the picture about 9 % too wide; this works out the exact correction. Needs FixFOV. 0 = as before
 RainDropletsScale = 0.5                  ; Size of the rain drops on the screen (1.0 = the game's size)
 LightTrailBlend = 1                      ; 0 = light trails are added onto the picture (game) | 1 = blended so that they never go brighter than white (no blown-out flares)
+GlobalNeon = 0                           ; 1 = every car uses the one neon texture HD_NEON of an HD texture pack instead of its own <car>_NEON. Only with such a pack
+GlobalShadowIG = 0                       ; 1 = every car uses the race shadow texture HD_SHADOWIG of an HD texture pack instead of its own. Only with such a pack
+GlobalShadowFE = 0                       ; 1 = the same in the menus (garage, shops) with HD_SHADOWFE. Only with such a pack
 
 [HUD]
 FixHUD = 1                               ; Places the race HUD at the screen edges at any aspect ratio, as far from its edge as at 4:3. Needed for HUDScale and HUDSafeZone
@@ -33,6 +36,7 @@ HUDScale = 95                            ; Size of the race HUD in percent (50 -
 HUDSafeZone = 0                          ; Moves the race HUD inward from the screen edges, in percent (0 - 10), for TVs. In the game: Options > Display > Advanced
 FEScale = 1.00                           ; Size of the menus (1.00 = the game's, 0.92 = as on the Xbox)
 AutoFitFE = 0                            ; 1 = shrinks the 16:9 menus to fit screens narrower than 16:9
+WidescreenSplash = 0                     ; 1 = full-screen menu pictures (640 x 480) are shown 16:9, for HD splash screen packs. The game's own 4:3 pictures would be stretched
 DisableCutsceneBorders = 1               ; Removes the black bars at the top and bottom in cutscenes
 HideCursorInRace = 1                     ; Hides the mouse cursor while racing. The menus keep it
 HideHUDKey = U                           ; Key that hides / shows the whole race HUD, for screenshots and videos (as in the controls file: U, VK_HOME, ...). Empty = none

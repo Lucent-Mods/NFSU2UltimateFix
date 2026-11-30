@@ -52,7 +52,8 @@ import Diagnostics;
 //     (Service 0x5660F0). MovieStop 0x511BC0 (skip / screen change) stops the MP4 reader and voice first.
 //  5. FEMovie 0x536850 sets the texture's vertical extent to height / next power of two (0x53695D..0x5369C8).
 //     For a 2160-line film that is 0.53, so half the picture would be stretched over the screen.
-//     The fix's texture is exactly the film's height, so the value is forced to 1.0 (mid hook 0x5369EC, [esp+0x10]; VP6 unchanged).
+//     The fix's texture is exactly the film's height, so the value is forced to 1.0 (mid hook 0x5369EC, [esp+0x10]).
+//     VP6 films get height / the texture's real height, which is the game's value for its own films and right for HD films.
 namespace MV
 {
     constexpr uintptr_t kOpen = 0x54BF70, kUpdate = 0x531DF0, kStop = 0x511BC0;
@@ -511,6 +512,25 @@ public:
         {
             CIniReader iniReader(WSF_INI);
             MV::bEnabled = iniReader.ReadInteger("MOVIES", "MP4Movies", 1) != 0;
+            if (*reinterpret_cast<const uint32_t*>(MV::kUV) == 0x2C24548B)                                // mov edx, [esp+0x2C]
+                MV::shUV = safetyhook::create_mid(MV::kUV, [](SafetyHookContext& ctx)
+                {
+                    // MP4 films have no border: [esp+0x10] = vertical extent, [esp+0x14] = 0.
+                    const uint8_t* game = *reinterpret_cast<uint8_t* const*>(0x8383A4);
+                    if (MV::active && game == MV::activeGame)
+                        *reinterpret_cast<float*>(ctx.esp + 0x10) = 1.0f;
+                    // VP6 (an HD film pack, too): the film's height over its texture's real height, not over the next
+                    // power of two (the same for the game's own films). Only without the border (+0x0C).
+                    else if (game && !game[0x0C])
+                    {
+                        const uint8_t* plat = *reinterpret_cast<uint8_t* const*>(MV::kHolder);
+                        auto* tex = plat ? *reinterpret_cast<IDirect3DTexture9* const*>(plat + 0x18) : nullptr;
+                        const int16_t h = *reinterpret_cast<const int16_t*>(MV::kHolder + 0x46);
+                        D3DSURFACE_DESC d;
+                        if (tex && h > 0 && SUCCEEDED(tex->GetLevelDesc(0, &d)) && d.Height)
+                            *reinterpret_cast<float*>(ctx.esp + 0x10) = std::min(1.0f, float(h) / float(d.Height));
+                    }
+                });
             if (!MV::bEnabled) { DiagNote("Movies: VP6 (the game's player; MP4Movies = 0)"); return; }
             const bool ok = *reinterpret_cast<const uint32_t*>(MV::kOpen) == 0x0000A164 &&          // mov eax, fs:[0]
                             *reinterpret_cast<const uint32_t*>(MV::kUpdate) == 0x010CEC81 &&        // sub esp, 0x10C
@@ -525,13 +545,6 @@ public:
             MV::shOpen = safetyhook::create_inline(MV::kOpen, MV::OpenHook);
             MV::shUpdate = safetyhook::create_inline(MV::kUpdate, MV::UpdateHook);
             MV::shStop = safetyhook::create_inline(MV::kStop, MV::StopHook);
-            if (*reinterpret_cast<const uint32_t*>(MV::kUV) == 0x2C24548B)                            // mov edx, [esp+0x2C]
-                MV::shUV = safetyhook::create_mid(MV::kUV, [](SafetyHookContext& ctx)
-                {
-                    // MP4 films have no border: [esp+0x10] = vertical extent, [esp+0x14] = 0.
-                    if (MV::active && *reinterpret_cast<uint8_t* const*>(0x8383A4) == MV::activeGame)
-                        *reinterpret_cast<float*>(ctx.esp + 0x10) = 1.0f;
-                });
             DiagNote("Movies: MP4 on - a film with MOVIES\\<name>.mp4 plays it (Media Foundation + XAudio2), the others the VP6");
         };
     }

@@ -15,6 +15,7 @@ It is one `.asi` file. The game files stay untouched.
 - Real anisotropic filtering, plus brightness and gamma that don't wash out the picture.
 - Render scale for window modes: render up to 2x and shrink with a filter for smoother edges.
 - Full colour range for the game's videos, and optional MP4 replacements for them.
+- Built-in support for HD texture packs: sharp HD fonts, cursor and HUD bars at the right size, optional 16:9 splash screens and one shared neon / shadow texture for all cars.
 
 **Frame rate**
 - A fixed 200 Hz simulation: the car drives the same at 60, 144 or 240 FPS, cutscenes run smooth and uncapped.
@@ -69,7 +70,7 @@ Coming from the old WidescreenFix? Leave your `NFSUnderground2.WidescreenFix.ini
 
 - Runs alongside NFSU2 ExtraOptions.
 - Do not use it together with another WidescreenFix or a separate high-FPS audio fix. The mod tells you at start if it finds one.
-- If NFSU_XtendedInput.asi or NFSU2FixedHoodCam.asi is installed, the matching part of this mod stays off and leaves it to them.
+- If NFSU_XtendedInput.asi, NFSU2FixedHoodCam.asi or NFSU2HDContentSupport.asi is installed, the matching part of this mod stays off and leaves it to them. NFSU2HDContentSupport is no longer needed.
 - Bayview Forever brings its own surround sound. With it installed, the Audio Mode option here stays at mono / stereo.
 - Do not install DSOAL. The game doesn't use EAX, and DSOAL mixes down the 5.1 output.
 
