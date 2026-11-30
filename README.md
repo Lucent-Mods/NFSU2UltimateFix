@@ -16,7 +16,7 @@ It is one `.asi` file. The game files stay untouched.
 - Render scale for window modes: render up to 2x and shrink with a filter for smoother edges.
 - Full colour range for the game's videos, and optional MP4 replacements for them.
 - Built-in support for HD texture packs: sharp HD fonts, cursor and HUD bars at the right size, optional 16:9 splash screens and one shared neon / shadow texture for all cars.
-- Custom fonts from the `CustomFonts` folder, as in xan1242's NFS_CustomFont: its HD font packs work without NFS_CustomFont.asi.
+- Built-in support for HD font packs made for xan1242's NFS_CustomFont (the `CustomFonts` folder). NFS_CustomFont.asi is no longer needed.
 
 **Frame rate**
 - A fixed 200 Hz simulation: the car drives the same at 60, 144 or 240 FPS, cutscenes run smooth and uncapped.
