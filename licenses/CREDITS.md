@@ -31,4 +31,5 @@ NFSU2UltimateFix stands on other people's work. This folder holds the license of
 No code was taken from these, but they helped:
 
 - [Bayview Forever](https://github.com/cleone12/nfsug2_bayviewforever) by cleone12: its address notes confirmed the game's cut quad / 5.1 sound path and that the game uses neither DirectSound3D nor EAX. The Audio Mode option here is written from scratch.
+- [NFSHDContentSupport](https://github.com/AeroWidescreen/NFSHDContentSupport) by Aero_ (AeroWidescreen): showed which places in the game count in a texture's own pixels and so break with HD texture packs, and the texture names HD packs use for a shared neon and shadow. The HD texture support here is written from scratch.
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) by ThirteenAG, which loads this mod. It is not included.

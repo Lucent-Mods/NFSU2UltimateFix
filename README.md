@@ -86,6 +86,7 @@ This mod would not exist without:
 - **xan1242** for NFSU-XtendedInput, which the controller support is built on.
 - **tnecul** for NFSU2FixedHoodCam and the idea behind the fixed hood camera.
 - **cleone12** for the Bayview Forever notes on the game's cut surround sound.
+- **Aero_** for NFSHDContentSupport, which showed where HD texture packs need help.
 - The authors of SMAA, safetyhook, Zydis, injector, Hooking.Patterns, MinHook, mINI and ModUtils.
 
 The full list with licenses is in [licenses/CREDITS.md](licenses/CREDITS.md).
