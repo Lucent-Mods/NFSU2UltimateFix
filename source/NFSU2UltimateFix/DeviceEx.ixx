@@ -28,9 +28,13 @@ import Windowed;
 //       UpdateTexture is not used for 2D / cube: it tracks dirt on the top level only, the smaller mips never arrive.
 //     - Volumes: AddDirtyBox(all) + UpdateTexture.
 //     - A managed vertex or index buffer becomes a DEFAULT one.
-//  6. Ex never reports a lost device. A mode change in exclusive fullscreen (S_PRESENT_MODE_CHANGED) is handed to the game
-//     as a lost device, so its own reset (0x5D1C40) runs. The device-level Reset is not reached on Ex, so the present
-//     parameters (0x86F870) are set right before the game's reset.
+//  6. Ex never reports a lost device. The plain device loses it on Alt+Tab in exclusive fullscreen: Present fails and the
+//     window goes to the taskbar. An Ex device keeps presenting and fights the desktop over the screen mode (flicker).
+//     - Exclusive fullscreen, game not in the foreground: the window is minimised and Present is skipped (the game gets
+//       a lost device, as with the plain device).
+//     - Back in the foreground: the game's own reset (0x5D1C40) runs once and takes the screen mode back.
+//     - A mode change (S_PRESENT_MODE_CHANGED) also hands the game a lost device and its reset.
+//     The device-level Reset is not reached on Ex, so the present parameters (0x86F870) are set right before the game's reset.
 //  7. The methods are hooked at their code in d3d9.dll, not in the vtable: the device's vtable is a heap table that
 //     changes after creation. Other devices and D3D objects in the process pass through unchanged.
 namespace DX
@@ -47,11 +51,14 @@ namespace DX
     IDirect3DDevice9Ex* pDevice = nullptr;  // the game's device
     bool bFlip = false;                     // FLIPEX on the game's swap chain
     bool bScaleChain = false;               // RenderScale: presented through the window-sized swap chain
-    bool bModeChanged = false;              // S_PRESENT_MODE_CHANGED seen, the game gets a lost device
+    bool bFullscreen = false;               // exclusive fullscreen
+    bool bAway = false;                     // exclusive fullscreen, another window in the foreground
+    bool bModeChanged = false;              // the game's reset is due: TestCooperativeLevel reports it
     bool bInside = false;                   // inside CreateDeviceEx, which may call the hooked entries itself
 
     void Adjust(D3DPRESENT_PARAMETERS* pp)
     {
+        bFullscreen = !pp->Windowed;
         const bool window = pp->Windowed && pp->MultiSampleType == D3DMULTISAMPLE_NONE;
         bFlip = window && RenderScaleRunning() == 100;
         bScaleChain = window && !bFlip;
@@ -70,10 +77,8 @@ namespace DX
     D3DDISPLAYMODEEX* Mode(const D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX& m)
     {
         if (pp->Windowed) return nullptr;
-        // a display mode has no alpha
-        const D3DFORMAT f = pp->BackBufferFormat == D3DFMT_A8R8G8B8 ? D3DFMT_X8R8G8B8 :
-                            pp->BackBufferFormat == D3DFMT_A1R5G5B5 ? D3DFMT_X1R5G5B5 : pp->BackBufferFormat;
-        m = { sizeof(m), pp->BackBufferWidth, pp->BackBufferHeight, pp->FullScreen_RefreshRateInHz, f, D3DSCANLINEORDERING_UNKNOWN };
+        // the same format as the back buffer: CreateDeviceEx refuses any other (A8R8G8B8 with an X8R8G8B8 mode fails)
+        m = { sizeof(m), pp->BackBufferWidth, pp->BackBufferHeight, pp->FullScreen_RefreshRateInHz, pp->BackBufferFormat, D3DSCANLINEORDERING_PROGRESSIVE };
         return &m;
     }
 
@@ -127,8 +132,27 @@ namespace DX
         if (GameDevice(d) && bModeChanged) return D3DERR_DEVICENOTRESET;
         return shTest.unsafe_stdcall<HRESULT>(d);
     }
+    // exclusive fullscreen: Alt+Tab as the plain device handled it; true = Present is skipped
+    bool AwayFromScreen(HWND wnd)
+    {
+        static bool seen = false;   // in the foreground once: the start (window not shown yet) is no Alt+Tab
+        if (GetForegroundWindow() == wnd) seen = true;
+        else if (seen)
+        {
+            if (!IsIconic(wnd)) ShowWindow(wnd, SW_MINIMIZE);
+            bAway = true;
+            return true;
+        }
+        if (bAway) { bAway = false; bModeChanged = true; return true; }   // one reset takes the screen back
+        return false;
+    }
     HRESULT WINAPI PresentHook(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) noexcept
     {
+        if (GameDevice(d) && bFullscreen)
+        {
+            D3DDEVICE_CREATION_PARAMETERS cp = {};
+            if (SUCCEEDED(pDevice->GetCreationParameters(&cp)) && AwayFromScreen(cp.hFocusWindow)) return D3DERR_DEVICELOST;
+        }
         HRESULT hr = S_OK;
         if (!GameDevice(d) || !bScaleChain || !PresentScaled(hr)) hr = shPresent.unsafe_stdcall<HRESULT>(d, src, dst, wnd, dirty);
         if (!GameDevice(d)) return hr;
@@ -478,6 +502,7 @@ public:
             // right before the game's reset (0x5D1C97): the present parameters it passes to Reset
             WFP::onBeforeReset() += []()
             {
+                DX::bModeChanged = false;
                 DX::ReleaseChain();
                 if (DX::pDevice) DX::Adjust(reinterpret_cast<D3DPRESENT_PARAMETERS*>(0x86F870));
             };
