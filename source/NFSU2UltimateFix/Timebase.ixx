@@ -89,6 +89,11 @@ export float TimebaseRefreshRate();
 //       second of world time. Exceptions: the bottom-out sparks (effect 5, call 0x5F5DA6), a one-shot from the step's
 //       impulse sum against a threshold, and the nitrous flames (effects 10 / 13): with the fixed step they burst once per
 //       frame at the drawn pose, and all particles move once per frame (ParticlesPerFrame), as without the fixed step.
+//     - Lap flags: RacingCar::UpdateLapCounts (0x5F7C30) clears RacingCar+0x0D (lap done) and +0x0E (split passed) every
+//       step and sets them when the car crosses the line. The HUD (LapCounter::Update 0x4AA1B0) reads them once per frame.
+//       With several steps per frame the next step clears them before the HUD reads them: no last-lap time and no
+//       "new lap record".
+//       A flag set in any step of the frame is shown to the HUD only: set while LapCounter::Update runs, then put back.
 //     - 200 Hz rules: things that act once per world step with constants made for 60 steps per second get
 //       k = min(1, 60 x step time) (1 at 60 fps and below):
 //       - Camera shake: World::DoTimestep (call 0x60A144) gives MaybeCameraShake (0x572E50) the car's acceleration of the step
@@ -895,6 +900,34 @@ namespace TB
         if (inSteps) return;
         reinterpret_cast<void(__thiscall*)(void*, float)>(fnParticleStep)(fx, dt);
     }
+    // lap flags of the frame's steps, for the HUD only
+    SafetyHookInline shUpdateLaps = {}, shLapCounter = {};
+    uintptr_t pCurrentRace = 0, fnGetRacingCar = 0;       // 0x890118, Race::GetRacingCar 0x5EEF60 (read at 0x4AA1BF / 0x4AA1C6)
+    std::vector<std::pair<uint8_t*, uint8_t>> lapFlags;   // RacingCar, +0x0D | +0x0E << 1
+    void __fastcall UpdateLapsHook(uint8_t* rc, void*) noexcept
+    {
+        shUpdateLaps.unsafe_thiscall<void>(rc);
+        if (!inSteps) return;
+        const uint8_t f = uint8_t((rc[0x0D] ? 1 : 0) | (rc[0x0E] ? 2 : 0));
+        if (!f) return;
+        for (auto& [car, flags] : lapFlags) if (car == rc) { flags |= f; return; }
+        lapFlags.emplace_back(rc, f);
+    }
+    int __fastcall LapCounterHook(void* hud, void*, void* player) noexcept
+    {
+        // the player's racing car, found as LapCounter::Update finds it (Player+4): a car of an ended race is never written
+        void* race = At<void*>(pCurrentRace);
+        uint8_t* rc = race ? reinterpret_cast<uint8_t*(__thiscall*)(void*, void*)>(fnGetRacingCar)(race, *reinterpret_cast<void**>(static_cast<uint8_t*>(player) + 4)) : nullptr;
+        auto it = std::find_if(lapFlags.begin(), lapFlags.end(), [rc](const auto& e) { return e.first == rc; });
+        if (!rc || it == lapFlags.end()) return shLapCounter.unsafe_thiscall<int>(hud, player);
+        const uint8_t old0 = rc[0x0D], old1 = rc[0x0E];
+        if (it->second & 1) rc[0x0D] = 1;
+        if (it->second & 2) rc[0x0E] = 1;
+        const int r = shLapCounter.unsafe_thiscall<int>(hud, player);
+        rc[0x0D] = old0; rc[0x0E] = old1;
+        return r;
+    }
+
     void ParticlesPerFrame(float dt)   // existing particles move first, so the new burst starts at the drawn exhaust
     {
         if (dt > 0.0f) reinterpret_cast<void(__thiscall*)(void*, float)>(fnParticleStep)(reinterpret_cast<void*>(pWorldEffects), dt);
@@ -939,6 +972,7 @@ namespace TB
         frameScaled = frameUnscaled = 0.0;
         while (n < kMaxSteps && acc >= h)
         {
+            if (n == 0) lapFlags.clear();                    // a frame without a step keeps the last frame's flags, as vanilla
             if (n > 0)
             {
                 // a further step in this frame: what the main loop does once per frame, per step - the input mode
@@ -1204,7 +1238,7 @@ public:
                     { "trail pass flares", "53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 53 56 E8 ? ? ? ? 8B 0D" },
                     { "flare vertex colour", "D9 E0 89 B4 24 E0 01 00 00 D9 94 24 10 02 00 00 89 B4 24 E4 01 00 00" },
                     { "trail composite", "6A FF 6A 02 6A 02 6A 01 8D 44 24 10 50 68 ? ? ? ? 6A 01 51 E8" },
-                    { "car neon", "55 8B EC 83 E4 F0 81 EC B4 0A 00 00 8B 45 14 85 C0" },
+                    { "car neon", "8B 86 14 2C 00 00 51 8D 96 18 2C 00 00 52 50 57 53 55 8B CE E8" },
                     { "overbright bloom factor", "DB 05 ? ? ? ? 39 35 ? ? ? ? 74 08 DD D8 D9 05 ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? 8B 11 8B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 56 68 C1 00 00 00" },
                     { "replay begin frame", "8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C" },
                     { "replay add data", "56 8B F1 8B 46 04 85 C0 74 4A 8B 44 24 10 8B 4C 24 0C 8B 54 24 08" },
@@ -1356,6 +1390,17 @@ public:
                 }
                 DiagNote("Timebase: flames and particles per frame %s", fnParticleStep ? "on" : "NOT FOUND");
 
+                // lap flags for the HUD (LapCounterHook)
+                if (auto laps = hook::pattern("83 EC 18 53 56 8B F1 8B 06 33 DB 88 5E 0D 88 5E 0E"); laps.size() == 1)  // 0x5F7C30
+                    shUpdateLaps = safetyhook::create_inline(laps.get_first(), UpdateLapsHook);
+                if (auto hud = hook::pattern("8B 44 24 04 83 EC 54 55 8B 68 04 56 57 8B F1 8B 0D"); shUpdateLaps && hud.size() == 1)   // 0x4AA1B0
+                {
+                    pCurrentRace = *hud.get_first<uintptr_t>(17);                                                        // 0x890118
+                    fnGetRacingCar = injector::GetBranchDestination(hud.get_first(22)).as_int();                         // 0x5EEF60
+                    shLapCounter = safetyhook::create_inline(hud.get_first(), LapCounterHook);
+                }
+                DiagNote("Timebase: lap flags for the HUD %s", shLapCounter ? "on" : "NOT FOUND");
+
                 // part 15: the input modes per step, the replay menu slow motion, the moving world blended between the steps
                 auto modes = hook::pattern("E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 05 E8");                       // 0x5812C1
                 auto pose = hook::pattern("8B 4E 0C 57 E8 ? ? ? ? 5F 5E 8B E5 5D C2 04 00");                 // 0x435A3B
@@ -1459,7 +1504,7 @@ public:
                 auto bloom = hook::get_pattern<uint8_t>("DB 05 ? ? ? ? 39 35 ? ? ? ? 74 08 DD D8 D9 05 ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? 8B 11 8B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 56 68 C1 00 00 00");   // 0x5CCB49
                 static auto BloomFactor = safetyhook::create_mid(bloom + 0x34, [](SafetyHookContext& regs) { regs.esi = TB::TrailScale(regs.esi); });   // 0x5CCB7D: esi = BLENDFACTOR
                 if (bLightTrailFix)
-                    shRenderNeon = safetyhook::create_inline(hook::get_pattern("55 8B EC 83 E4 F0 81 EC B4 0A 00 00 8B 45 14 85 C0"), RenderNeonHook);   // 0x60D7F0
+                    shRenderNeon = safetyhook::create_inline(injector::GetBranchDestination(hook::get_pattern<uint8_t>("8B 86 14 2C 00 00 51 8D 96 18 2C 00 00 52 50 57 53 55 8B CE E8", 20)).as_int(), RenderNeonHook);   // 0x615AC7 -> 0x60D7F0
                 if (nLightTrailBlend == 1)
                 {
                     auto comp = hook::get_pattern<uint8_t>("6A FF 6A 02 6A 02 6A 01 8D 44 24 10 50 68 ? ? ? ? 6A 01 51 E8");             // 0x5CBD91

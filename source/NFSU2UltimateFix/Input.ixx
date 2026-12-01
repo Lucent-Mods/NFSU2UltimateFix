@@ -115,6 +115,7 @@ namespace IN
     bool bActive = false;
     ScannerConfig configs[MAX_JOY_EVENT];
     uint8_t eventState[MAX_JOY_EVENT];         // last state sent per event (digital: 0 / 1, analog: the byte)
+    int8_t pressPort[MAX_JOY_EVENT];           // digital: the port whose queue got the press (-1 = none)
 
     typedef DWORD(WINAPI* XInputGetState_t)(DWORD, XINPUT_STATE*);
     XInputGetState_t pXInputGetState = nullptr;
@@ -236,6 +237,19 @@ namespace IN
     // Return 0 for no change, JoyEvent for "released", JoyEvent + (value << 8) for "pressed" / an analog value.
     int __cdecl ScanNone(void*, unsigned*, unsigned, ScannerConfig*, void*) { return 0; }
 
+    // Both ports' action queues poll the same digital event (the last argument is the queue, +0x1B4 its port).
+    // The release goes to the port that got the press; another port's poll leaves it waiting. Otherwise that port could
+    // take the release, and the menu on the pressing port keeps scrolling until the next press.
+    bool DigitalChanged(unsigned ev, uint8_t down, const void* queue)
+    {
+        if (down == eventState[ev]) return false;
+        const int8_t port = int8_t(*reinterpret_cast<const int*>(static_cast<const uint8_t*>(queue) + 0x1B4));
+        if (!down && pressPort[ev] >= 0 && pressPort[ev] != port) return false;
+        eventState[ev] = down;
+        pressPort[ev] = down ? port : -1;
+        return true;
+    }
+
     // Front-end events (FENG_START..FENG_QUIT, 0x1E..0x32) are not recorded into a replay. The game's driving action map has none,
     // so a vanilla replay never holds them. Otherwise the replay would drive its own menu (nitro = back ends it, A pauses).
     // This applies only while the input of a recorded world step is read (Timebase.ixx sets the flag around
@@ -245,20 +259,18 @@ namespace IN
         return bRecordingStepInput && ev >= JOY_EVENT_FENG_START && ev <= JOY_EVENT_FENG_QUIT;
     }
 
-    int __cdecl ScanUpOrDown(void*, unsigned*, unsigned, ScannerConfig* c, void*)
+    int __cdecl ScanUpOrDown(void*, unsigned*, unsigned, ScannerConfig* c, void* queue)
     {
         const uint8_t down = (PadDown(c) || KeyDown(c->keycode)) ? 1 : 0;
-        if (down == eventState[c->JoyEvent] && !IsTimeCritical(c->JoyEvent)) return 0;
-        eventState[c->JoyEvent] = down;
+        if (!DigitalChanged(c->JoyEvent, down, queue) && !IsTimeCritical(c->JoyEvent)) return 0;
         if (RecordingFE(c->JoyEvent)) return 0;
         return down ? int(c->JoyEvent + (c->param << 8)) : int(c->JoyEvent);
     }
 
-    int __cdecl ScanDown(void*, unsigned*, unsigned, ScannerConfig* c, void*)   // only the press
+    int __cdecl ScanDown(void*, unsigned*, unsigned, ScannerConfig* c, void* queue)   // only the press
     {
         const uint8_t down = (PadDown(c) || KeyDown(c->keycode)) ? 1 : 0;
-        if (down == eventState[c->JoyEvent]) return 0;
-        eventState[c->JoyEvent] = down;
+        if (!DigitalChanged(c->JoyEvent, down, queue)) return 0;
         if (RecordingFE(c->JoyEvent)) return 0;
         return down ? int(c->JoyEvent) : 0;
     }
@@ -317,6 +329,7 @@ namespace IN
     {
         bFocus = *pGameHwnd && GetForegroundWindow() == *pGameHwnd;
         ReadPad();
+        if (*pDeviceCount != (padConnected ? 2 : 1)) memset(pressPort, -1, sizeof(pressPort));   // a port stops being polled
         *pDeviceCount = padConnected ? 2 : 1;
         *pJoystickTypeP1 = 1;                  // the keyboard is always there
         *pJoystickTypeP2 = 0xFF;               // no second player
@@ -456,6 +469,7 @@ namespace IN
             c.ScannerFunctionPointer = static_cast<unsigned int>(fn);
         }
         memset(eventState, 0, sizeof(eventState));
+        memset(pressPort, -1, sizeof(pressPort));
 
         steerLeftButton = WORD(ConvertXInputNameToBitmask(controls.ReadString("Events", "SteerLeftButton", "").c_str()));
         steerRightButton = WORD(ConvertXInputNameToBitmask(controls.ReadString("Events", "SteerRightButton", "").c_str()));

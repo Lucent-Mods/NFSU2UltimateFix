@@ -27,6 +27,7 @@ import Input;
 //  2. HideCursorInRace
 //     - The game's cursor sprite (RenderCursor 0x50B460, called only at 0x537913) shows for 2 s after every mouse move.
 //       It is not drawn while racing.
+//     - Replays keep the cursor: their menu (play, pause, cameras) takes the mouse. ReplayManager+0 != 0 means playback.
 //     - The Windows cursor (XtendedInput) is handled in Compat.ixx through ComfortInRace().
 //  3. PauseRoadNoiseFix (vanilla bug)
 //     - The road-noise sound object plays two FX_ROADNOISE loops per side.
@@ -47,6 +48,7 @@ namespace CF
     bool bSafeSave = true, bHideCursorInRace = true, bPauseRoadNoiseFix = true;
     uint8_t** pSoundMgr = nullptr;        // 0x82B884 EAXSound
     int* pGameFlowState = nullptr;        // 0x8654A4: 3 front end, 6 world
+    int** pReplayManager = nullptr;       // 0x8650B8 ReplayManager (+0: playback)
     uintptr_t fnRenderCursor = 0;
     uintptr_t fnOpen = 0;                 // the game's CRT _open 0x7605C9 (its _write / _close use the same fd table)
     int nSaveBackups = 3;                 // [SAVES] SaveBackups: generations kept (0 = none)
@@ -57,8 +59,9 @@ namespace CF
         if (!pGameFlowState || *pGameFlowState != 6) return false;
         // The dyno (RaceMode 0x89E7B0 == 8) runs as a race, but its tuning screens are menus that take the mouse.
         if (*reinterpret_cast<const int*>(0x89E7B0) == 8) return false;
+        if (pReplayManager && *pReplayManager && **pReplayManager) return false;   // replay playback: the replay menu
         const int* rc = Rc();
-        return rc && (rc[0] == 2 || rc[0] == 4 || rc[0] == 5);   // flyby, driving, instant replay (not pause / post-race)
+        return rc && (rc[0] == 2 || rc[0] == 4);   // flyby, driving (not pause / post-race)
     }
 
     // ---------------------------------------------------------------- 1. safe save
@@ -145,6 +148,8 @@ public:
 
             auto pState = hook::pattern("DB 44 24 1C D8 0D ? ? ? ? D8 1D ? ? ? ? DF E0 F6 C4 41 75 0D 83 3D ? ? ? ? 03");   // 0x50B4A8 (RenderCursor)
             if (pState.size() == 1) pGameFlowState = *pState.get_first<int*>(0x19);                                         // 0x8654A4
+            auto pReplay = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C");                            // 0x581382 (BeginFrame call)
+            if (pReplay.size() == 1) pReplayManager = *pReplay.get_first<int**>(2);                                         // 0x8650B8
             std::string notes;
 
             // 1. safe save

@@ -25,6 +25,7 @@ It is one `.asi` file. The game files stay untouched.
 
 **Display**
 - Exclusive fullscreen, borderless fullscreen, borderless window, window or resizable window, switchable in the game's menu.
+- Window modes without dropped frames: a D3D9Ex device shows every picture with a flip swap chain instead of the desktop compositor's copy, also with render scale. Not with DXVK, RTX Remix or another d3d9.dll.
 - Pick the monitor in the menu. Window modes switch at once.
 
 **Controls**

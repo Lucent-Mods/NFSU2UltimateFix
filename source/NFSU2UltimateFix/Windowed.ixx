@@ -27,11 +27,13 @@ export bool MonitorLive(int monitor);       // moves the window to that monitor 
 export void WindowPlace(int w, int h);      // frame, size and place for a w x h picture (after a resolution change)
 export int RenderScaleRunning();            // back buffer size relative to the window's picture size, in percent (100 = same)
 export void RenderScalePresent(uintptr_t esp);   // called right before the game's Present (Timebase.ixx, 0x5D2BC6): filtered shrink
+export void RenderScaleBySwapChain(bool on);    // DeviceEx.ixx shrinks into its own FLIPEX swap chain instead
 
 namespace WM
 {
     int nModeAtStart = 0, nModeRunning = 0;
     int nScale = 100;                           // [DISPLAY] RenderScale, read at start; window modes only
+    bool bBySwapChain = false;                  // the shrink is done by DeviceEx.ixx
     SafetyHookInline shSetSize;                 // 0x5B9A60(w, h): the device's size -> screen size 0x870980 and present parameters
     uint32_t* pParams = nullptr;                // its D3DPRESENT_PARAMETERS 0x86F870 (+0x10 MultiSampleType, +0x18 SwapEffect)
     void __cdecl SetSizeHook(int w, int h)
@@ -164,7 +166,8 @@ int WindowedModeAtStart() { return WM::nModeAtStart; }
 int MonitorAtStart() { return WM::nMonitorAtStart; }
 int WindowedModeRunning() { return WM::nModeRunning; }
 int RenderScaleRunning() { return WM::nScale; }
-void RenderScalePresent(uintptr_t esp) { if (WM::nScale != 100) WM::Shrink(esp); }
+void RenderScalePresent(uintptr_t esp) { if (WM::nScale != 100 && !WM::bBySwapChain) WM::Shrink(esp); }
+void RenderScaleBySwapChain(bool on) { WM::bBySwapChain = on; if (on) WM::ReleaseShrink(); }
 int MonitorRunning() { return WM::nMonitorRunning; }
 
 void WindowPlace(int w, int h)
