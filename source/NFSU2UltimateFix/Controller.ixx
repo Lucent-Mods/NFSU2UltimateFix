@@ -4,10 +4,12 @@ module;
 #include "usercall.hpp"
 #define DIRECTINPUT_VERSION 0x0700
 #include <dinput.h>
+#include <unordered_map>
 
 export module Controller;
 
 import ComVars;
+import Input;
 
 // RenderCursor 0x50B460: the game's cursor sprite is not drawn while the mouse steers the camera.
 SafetyHookInline shRenderCursor = {};
@@ -41,18 +43,39 @@ public:
                 const char* MenuTextsXBOX[] = { "`XB_VIEW` Quit Game", "`XB_A` Continue", "`XB_B` Back", "`XB_Y` Reset Keys To Default", "`XB_X` Activate GPS", "`XB_X` Deactivate GPS", "`XB_A` Install Package", "`XB_A` Install Part", "`XB_A` Install Paint", "`XB_A` Install Decal", "`XB_X` Reset To Default", "`XB_X` Delete Tuned Car", "`XB_B` Logoff", "`XB_X` Cancel Changes", "`XB_X` Customize", "`XB_X` Host LAN Server", "`XB_A` Read Message", "`XB_X` Delete", "`XB_X` Test N2O Purge", "`XB_A` Accept", "`XB_X` Reset to default", "`XB_A` Select", "`XB_X` Open/Close Doors", "`XB_X` Open/Close Hood" };
                 const char* MenuTextsPS[] = { "`PS_SHARE` Quit Game", "`PS_CROSS` Continue", "`PS_CIRCLE` Back", "`PS_TRIANGLE` Reset Keys To Default", "`PS_SQUARE` Activate GPS", "`PS_SQUARE` Deactivate GPS", "`PS_CROSS` Install Package", "`PS_CROSS` Install Part", "`PS_CROSS` Install Paint", "`PS_CROSS` Install Decal", "`PS_SQUARE` Reset To Default", "`PS_SQUARE` Delete Tuned Car", "`PS_CIRCLE` Logoff", "`PS_SQUARE` Cancel Changes", "`PS_SQUARE` Customize", "`PS_SQUARE` Host LAN Server", "`PS_CROSS` Read Message", "`PS_SQUARE` Delete", "`PS_SQUARE` Test N2O Purge", "`PS_CROSS` Accept", "`PS_SQUARE` Reset to default", "`PS_CROSS` Select", "`PS_SQUARE` Open/Close Doors", "`PS_SQUARE` Open/Close Hood" };
 
+                // The menu action behind each text (Input.ixx): 0 select, 1 back, 2 button 1, 3 button 2, 4 quit.
+                // With the built-in input the button or key comes from the current bindings; the tables above are the
+                // defaults, used with XtendedInput or the game's own input.
+                static const int MenuAction[] = { 4, 0, 1, 2, 3, 3, 0, 0, 0, 0, 3, 3, 1, 3, 3, 3, 0, 3, 3, 0, 3, 0, 3, 3 };
+                static_assert(std::size(MenuAction) == std::size(MenuTexts));
                 static std::vector<std::string> vMenuStrings(MenuTexts, std::end(MenuTexts));
                 static std::vector<std::string> vMenuStringsPC(MenuTextsPC, std::end(MenuTextsPC));
                 static std::vector<std::string> vMenuStringsXBOX(MenuTextsXBOX, std::end(MenuTextsXBOX));
                 static std::vector<std::string> vMenuStringsPS(MenuTextsPS, std::end(MenuTextsPS));
 
-                auto pattern = hook::pattern("8B 0D ? ? ? ? 85 C9 50 74 12 8B 44"); //0x5124DD (v1.1)
+                // Only the help bar's own strings get a button. The same words are also menu entries ("Customize")
+                // or dialog titles ("Quit Game" uses the help bar's own text id), which stay plain.
+                // The help bar (0x54E6E0) gives each of its strings the text id of its button (0x52D330).
+                // Each string is remembered with that id.
+                static std::unordered_map<const void*, uint32_t> helpBarStrings;
+                static auto HelpBarText = safetyhook::create_mid(hook::get_pattern("E8 ? ? ? ? 8B 4E 10 85 C9 74 ? 50 51 E8", 12), [](SafetyHookContext& regs)
+                {
+                    helpBarStrings[reinterpret_cast<const void*>(regs.ecx)] = regs.eax;   // FEngSetLanguageHash(string, id)
+                });
+
+                // GetLocalizedWideString 0x512570, after the text was found. Both callers (cFEngRender::RenderString and the
+                // string size 0x51D170) keep the FEString in esi, and the text id is the third argument.
+                auto pattern = hook::pattern("8B 0D ? ? ? ? 85 C9 50 74 12 8B 44"); //0x51257D
                 static auto dword_8383DC = *pattern.count(1).get(0).get<uint32_t*>(2);
                 struct MenuText
                 {
                     void operator()(injector::reg_pack& regs)
                     {
                         regs.ecx = *dword_8383DC;   // the replaced mov ecx, [0x8383DC]
+
+                        const auto hb = helpBarStrings.find(reinterpret_cast<const void*>(regs.esi));
+                        if (hb == helpBarStrings.end() || hb->second != *reinterpret_cast<const uint32_t*>(regs.esp + 0xC))
+                            return;
 
                         auto pszStr = (char*)regs.eax;
                         auto it = std::find(vMenuStrings.begin(), vMenuStrings.end(), pszStr);
@@ -61,7 +84,12 @@ public:
                         if (it != vMenuStrings.end() && nButtonIcons != 4)
                         {
                             const int mode = IconMode();
-                            regs.eax = (uint32_t)(mode == 1 ? vMenuStringsXBOX[i] : mode == 2 ? vMenuStringsPS[i] : vMenuStringsPC[i]).c_str();
+                            static std::string bound;   // the game copies it to its wide buffer at once
+                            bound = InputMenuActionText(MenuAction[i], mode);
+                            if (!bound.empty())
+                                regs.eax = (uint32_t)(bound += " " + vMenuStrings[i]).c_str();
+                            else
+                                regs.eax = (uint32_t)(mode == 1 ? vMenuStringsXBOX[i] : mode == 2 ? vMenuStringsPS[i] : vMenuStringsPC[i]).c_str();
                         }
                     }
                 }; injector::MakeInline<MenuText>(pattern.get_first(0), pattern.get_first(6));

@@ -145,6 +145,7 @@ void LoadDatFile()
 //     - moves with its anchor from the 4:3 edge to the HUD edge (HudAspectRatioConstraint),
 //     - scales around its anchor (HUDScale),
 //     - and moves inward (HUDSafeZone).
+//     Objects that cover the whole canvas (size at FEObjData +0x38) are left out.
 //  4. Only the render matrix changes. The game's own coordinates stay untouched, so code that combines positions
 //     (blips and map, bars and backing) stays consistent. At 4:3, 100 % and 0 % nothing moves.
 //  5. This replaces the old .dat position table, whose 4 hooks matched exact positions and wrote into package data.
@@ -238,6 +239,9 @@ namespace HUDL
     {
         auto it = std::lower_bound(anchors.begin(), anchors.end(), data, [](const Anchor& a, const uint8_t* d) { return a.data < d; });
         if (it == anchors.end() || it->data != data) return;
+        // A backing over the whole canvas stays as the game draws it, so the darkening at the race end
+        // covers the full screen at any HUD size.
+        if (*reinterpret_cast<const float*>(data + 0x38) >= 640.0f && *reinterpret_cast<const float*>(data + 0x3C) >= 480.0f) return;
         const float s = nScale / 100.0f, safe = nSafe / 100.0f;
         const float ax = it->ax, ay = it->ay;
         const float edge43 = ax * 320.0f, edgeX = ax * hw, edgeY = ay * 240.0f;
