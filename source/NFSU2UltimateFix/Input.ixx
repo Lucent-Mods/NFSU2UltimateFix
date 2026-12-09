@@ -93,6 +93,9 @@ export bool InputCaptureActive(int row, int col);
 export void InputResetBindings();
 export bool InputClearBinding(int row, int col);   // removes one binding; not on the menu page (it must stay usable)
 export void InputCaptureSetDoneFlag(int* flag);    // set to 0 when a capture ends (the page waits on it)
+// What a menu action is bound to, for the menus' help texts: 0 select, 1 back, 2 button 1, 3 button 2, 4 quit.
+// mode 1 = Xbox / 2 = PlayStation icon token, 3 = "[Key]". Empty when unbound or when the built-in input is off.
+export std::string InputMenuActionText(int action, int mode);
 
 namespace IN
 {
@@ -839,6 +842,14 @@ std::string InputBindingText(int row, int col)
 void InputCaptureStart(int row, int col) { if (row >= 0 && row < IN::RowCount() && !(col == 1 && IN::Rows()[row].axis)) { IN::capRow = row; IN::capCol = col; IN::capArmed = false; IN::capStart = GetTickCount(); } }
 bool InputCaptureActive(int row, int col) { return IN::capRow == row && IN::capCol == col; }
 void InputCaptureSetDoneFlag(int* flag) { IN::capDone = flag; }
+std::string InputMenuActionText(int action, int mode)
+{
+    static const unsigned kEvents[] = { JOY_EVENT_FENG_SELECT, JOY_EVENT_FENG_CANCEL, JOY_EVENT_FENG_BUTTON0, JOY_EVENT_FENG_BUTTON1, JOY_EVENT_FENG_QUIT };
+    if (!IN::bActive || action < 0 || action >= int(std::size(kEvents))) return "";
+    const IN::ScannerConfig& c = IN::configs[kEvents[action]];
+    if (mode == 3) return c.keycode ? std::string("[") + ControlsTextsPC[c.keycode] + "]" : "";
+    return c.Bind ? ConvertBitmaskToControlString(mode == 2 ? 1 : 0, c.Bind) : "";
+}
 void InputResetBindings()
 {
     // the default file back, then read again

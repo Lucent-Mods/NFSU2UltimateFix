@@ -13,6 +13,12 @@ export bool DynFovEnabled();
 export void DynFovSetEnabled(bool on);
 export bool CamShakeEnabled();
 export void CamShakeSetEnabled(bool on);
+// The values of the FOV and Camera Shake pages, by name as in [DYNAMICCAMERA]. Cameras 0..4: Far, Near, Bumper, Hood, Drift.
+export constexpr int kCamCount = 5;
+export const char* CamName(int cam);
+export float CamGameFov(int cam);            // the game's own base FOV in degrees
+export float CamGet(const char* key, int cam);
+export void  CamSet(const char* key, int cam, float v);
 
 // Offset from the game's original camera (zero = original camera)
 static float YawOffset = 0.0f;
@@ -429,6 +435,41 @@ bool DynFovEnabled() { return FOV::dynOn; }
 void DynFovSetEnabled(bool on) { FOV::dynOn = on; }
 bool CamShakeEnabled() { return FOV::shakeOn; }
 void CamShakeSetEnabled(bool on) { FOV::shakeOn = on; }
+const char* CamName(int cam) { return FOV::cams[cam].name; }
+float CamGameFov(int cam) { return FOV::povOrig[FOV::cams[cam].mode] * 360.0f / 65536.0f; }
+// The value behind an INI key. Per camera keys are given without the camera's name:
+// "FOV", "DynamicFOV", "DynamicFOVWidening", "Shake", "ShakeStrength". Toggles come back as 0 / 1.
+float* CamValue(const char* key, int cam)
+{
+    using namespace FOV;
+    static float b;
+    auto flag = [](bool& v) { b = v ? 1.0f : 0.0f; return &b; };
+    Cam& c = cams[std::clamp(cam, 0, kCamCount - 1)];
+    if (!strcmp(key, "FOV")) return &c.baseDeg;
+    if (!strcmp(key, "DynamicFOV")) return flag(c.dyn);
+    if (!strcmp(key, "DynamicFOVWidening")) return &c.widen;
+    if (!strcmp(key, "Shake")) return flag(c.shake);
+    if (!strcmp(key, "ShakeStrength")) return &c.shakeAmt;
+    if (!strcmp(key, "DynamicFOVFullSpeed")) return &fullSpeed;
+    if (!strcmp(key, "DynamicFOVSmoothing")) return &smoothMs;
+    if (!strcmp(key, "ShiftDip")) return flag(dipOn);
+    if (!strcmp(key, "ShiftDipStrength")) return &dipPct;
+    if (!strcmp(key, "CameraShakeFullSpeed")) return &shakeFullSpeed;
+    if (!strcmp(key, "CameraShakeFrequency")) return &shakeFreq;
+    if (!strcmp(key, "CameraShakeIdle")) return &shakeIdle;
+    return nullptr;
+}
+float CamGet(const char* key, int cam) { const float* v = CamValue(key, cam); return v ? *v : 0.0f; }
+void CamSet(const char* key, int cam, float v)
+{
+    using namespace FOV;
+    Cam& c = cams[std::clamp(cam, 0, kCamCount - 1)];
+    if (!strcmp(key, "DynamicFOV")) c.dyn = v != 0.0f;
+    else if (!strcmp(key, "Shake")) c.shake = v != 0.0f;
+    else if (!strcmp(key, "ShiftDip")) dipOn = v != 0.0f;
+    else if (float* p = CamValue(key, cam)) *p = v;
+    if (!strcmp(key, "FOV") && hooked) ApplyBase();   // the movers glide to the new base FOV themselves
+}
 
 class Camera
 {

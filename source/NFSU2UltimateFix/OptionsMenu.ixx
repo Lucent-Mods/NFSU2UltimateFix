@@ -4,6 +4,7 @@ module;
 #include <string>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <d3d9.h>
 #include "BrightnessPS.h"
 
@@ -41,6 +42,8 @@ import Windowed;
 //       same base ctor 0x552780, a copy of vtable 0x795E00 (Setup = the added rows; NotificationMessage = Back returns to the
 //       Display page with the cursor on "Advanced").
 //     - Without the flag the real Customize page is built as before.
+//     - "FOV Settings" (always) and "Camera Shake Settings" (only with Camera Shake on) open sub-pages with the
+//       [DYNAMICCAMERA] values per camera. They are the same screen, rebuilt in place by the game's own rebuild message.
 //  3. Brightness and Gamma, two separate settings
 //     - Brightness: Customize page slider, 50..150 %, [GRAPHICS] Brightness. The picture is multiplied by the factor.
 //     - Gamma: Advanced page, 1.6..2.8 (2.2 = the game's own), [GRAPHICS] Gamma. The picture looks as on a screen with that gamma.
@@ -342,7 +345,13 @@ namespace OM
     void* gyroVtbl[17];                   // DualSense gyro steering
     void* scaleVtbl[17];                  // render scale (Advanced page)
     int nScalePending = -1;               // -1: not read yet
-    bool ctrlPage = false;                // the Customize screen made last is the Controller page
+    // What the Customize screen made last shows. FOV and Camera Shake are sub-pages of the Advanced page:
+    // the same screen, rebuilt in place.
+    enum Page { PAGE_ADVANCED, PAGE_CONTROLLER, PAGE_FOV, PAGE_SHAKE } page = PAGE_ADVANCED;
+    int pendingPage = -1, pendingRow = 0; // a rebuild asked for by a row, done after the message (the row is deleted by it)
+    int fovRow = 0, shakeRow = 0, shakeSetRow = 0;   // rows of the Advanced page (1-based, 0 = not there)
+    void* camToggleVtbl[17];              // the FOV and Camera Shake pages' rows (CamRows)
+    void* camSliderVtbl[19];
     int* pOptionIndex = nullptr;          // 0x83AA04: the Options main menu's chosen entry (4 = Controller)
     const char* controlsPkg = nullptr;    // "UI_Options_PC_Controller.fng"
     const char* optionsMainPkg = nullptr; // "UI_OptionsMain.fng"
@@ -434,7 +443,7 @@ namespace OM
         }
         VCall(w, 3);
     }
-    // Dynamic FOV and Camera Shake (Camera.ixx, [DYNAMICCAMERA]; the per-camera values only in the INI)
+    // Dynamic FOV and Camera Shake (Camera.ixx, [DYNAMICCAMERA]; the per-camera values on the FOV / Camera Shake pages)
     void __fastcall ShakeDraw(void* w, void*)
     {
         Printf(Field(w, 0x2C), "%s", "Camera Shake");
@@ -447,9 +456,95 @@ namespace OM
             CamShakeSetEnabled(!CamShakeEnabled());
             IniSetInt("DYNAMICCAMERA", "CameraShake", CamShakeEnabled() ? 1 : 0);
             Blink(w, msg);
+            pendingPage = PAGE_ADVANCED; pendingRow = shakeRow;   // "Camera Shake Settings" comes and goes with it
         }
         VCall(w, 3);
     }
+
+    // ---- the FOV and Camera Shake pages ([DYNAMICCAMERA], Camera.ixx)
+    // One row per value. Per camera rows are named after the camera, the INI key is <camera><key>.
+    struct CamRow { const char* key; bool perCam, toggle; float lo, hi, step; const char* fmt; };
+    const CamRow kFovBase      = { "FOV", true, false, 49.0f, 120.0f, 1.0f, "%s Camera FOV %d" };   // 49 = the game's own FOV
+    const CamRow kFovDyn       = { "DynamicFOV", true, true, 0, 0, 0, "%s Camera Dynamic FOV" };
+    const CamRow kFovWiden     = { "DynamicFOVWidening", true, false, 0.0f, 60.0f, 5.0f, "%s Camera Widening %d%%" };
+    const CamRow kFovFull      = { "DynamicFOVFullSpeed", false, false, 100.0f, 400.0f, 10.0f, "Full Widening At %d km/h" };
+    const CamRow kFovSmooth    = { "DynamicFOVSmoothing", false, false, 0.0f, 2000.0f, 50.0f, "Widening Smoothing %d ms" };
+    const CamRow kFovDip       = { "ShiftDip", false, true, 0, 0, 0, "Shift Dip" };
+    const CamRow kFovDipAmt    = { "ShiftDipStrength", false, false, 0.0f, 20.0f, 1.0f, "Shift Dip Strength %d%%" };
+    const CamRow kShakeOn      = { "Shake", true, true, 0, 0, 0, "%s Camera Shake" };
+    const CamRow kShakeAmt     = { "ShakeStrength", true, false, 0.0f, 200.0f, 10.0f, "%s Camera Shake Strength %d%%" };
+    const CamRow kShakeFull    = { "CameraShakeFullSpeed", false, false, 100.0f, 400.0f, 10.0f, "Full Shake At %d km/h" };
+    const CamRow kShakeFreq    = { "CameraShakeFrequency", false, false, 1.0f, 30.0f, 1.0f, "Shake Frequency %d Hz" };
+    const CamRow kShakeIdle    = { "CameraShakeIdle", false, false, 0.0f, 100.0f, 5.0f, "Shake When Standing %d%%" };
+    struct CamRowAt { const CamRow* row; int cam; };
+    std::unordered_map<const void*, CamRowAt> camRows;   // widget -> its value, filled by AdvSetup
+
+    void CamLabel(void* w, const CamRowAt& r, float v)
+    {
+        const char* cam = r.row->perCam ? CamName(r.cam) : "";
+        const int n = static_cast<int>(lrintf(v));
+        if (r.row == &kFovBase && v < 10.0f)
+            Printf(Field(w, 0x2C), "%s Camera FOV Game (%d)", cam, static_cast<int>(lrintf(CamGameFov(r.cam))));
+        else if (r.row->perCam) Printf(Field(w, 0x2C), r.row->fmt, cam, n);
+        else Printf(Field(w, 0x2C), r.row->fmt, n);
+    }
+    void SaveCam(const CamRowAt& r, float v)
+    {
+        CamSet(r.row->key, r.cam, v);
+        const std::string key = r.row->perCam ? std::string(CamName(r.cam)) + r.row->key : r.row->key;
+        IniSetInt("DYNAMICCAMERA", key.c_str(), static_cast<int>(lrintf(v)));
+    }
+    void __fastcall CamToggleDraw(void* w, void*)
+    {
+        auto it = camRows.find(w);
+        if (it == camRows.end()) return;
+        CamLabel(w, it->second, 0.0f);
+        Printf(Field(w, 0x30), "%s", CamGet(it->second.row->key, it->second.cam) != 0.0f ? "On" : "Off");
+    }
+    void __fastcall CamToggleAct(void* w, void*, const char* pkg, uint32_t msg)
+    {
+        auto it = camRows.find(w);
+        if (it != camRows.end() && (msg == PAD_LEFT || msg == PAD_RIGHT))
+        {
+            SaveCam(it->second, CamGet(it->second.row->key, it->second.cam) != 0.0f ? 0.0f : 1.0f);
+            Blink(w, msg);
+        }
+        VCall(w, 3);
+    }
+    void __fastcall CamSliderDraw(void* w, void*)
+    {
+        auto it = camRows.find(w);
+        if (it != camRows.end()) CamLabel(w, it->second, CamGet(it->second.row->key, it->second.cam));
+    }
+    void __fastcall CamSliderInit(void* w, void*)
+    {
+        auto it = camRows.find(w);
+        if (it == camRows.end()) return;
+        const CamRow& r = *it->second.row;
+        const float v = CamGet(r.key, it->second.cam);
+        SliderInit(w, r.lo, r.hi, r.step, std::clamp(&r == &kFovBase && v < 10.0f ? r.lo : v, r.lo, r.hi));
+    }
+    void __fastcall CamSliderAct(void* w, void*, const char* pkg, uint32_t msg)
+    {
+        auto it = camRows.find(w);
+        float v;
+        if (it != camRows.end() && SliderMoved(w, msg, v))
+        {
+            const CamRow& r = *it->second.row;
+            v = std::clamp(lrintf((v - r.lo) / r.step) * r.step + r.lo, r.lo, r.hi);
+            SaveCam(it->second, &r == &kFovBase && v <= r.lo ? 0.0f : v);   // the bottom of the FOV slider is the game's value
+        }
+        VCall(w, 3);
+    }
+
+    // "FOV Settings" / "Camera Shake Settings" on the Advanced page: open the sub-page in place, no package switch
+    template <Page P> void __fastcall SubAct(void* w, void*, const char* pkg, uint32_t msg)
+    {
+        if (msg == Button_Pressed) { pendingPage = P; pendingRow = 1; }
+    }
+    template <Page P> void __fastcall SubDraw(void* w, void*) { Printf(Field(w, 0x2C), "%s", P == PAGE_FOV ? "FOV Settings" : "Camera Shake Settings"); }
+    void* fovSubVtbl[16];
+    void* shakeSubVtbl[16];
     void __fastcall DynFovDraw(void* w, void*)
     {
         Printf(Field(w, 0x2C), "%s", "Dynamic FOV");
@@ -747,74 +842,170 @@ namespace OM
     void __fastcall AdvSetup(uint8_t* scr, void*)
     {
         advRows = 0;
-        auto toggle = [scr](void** vt)
+        // The row's draw and initial value run inside the Add call, so a CamRow is registered before it (pre).
+        auto toggle = [scr](void** vt, const CamRowAt* pre = nullptr)
         {
             if (void* w = GameMalloc(0x54))
             {
                 reinterpret_cast<void(__thiscall*)(void*, void*, void*, void*, void*, int)>(fnToggleCtor)(w, scr + 0xFC, scr + 0x10C, scr + 0x114, scr + 0x11C, 1);
                 *reinterpret_cast<void***>(w) = vt;
+                if (pre) camRows[w] = *pre;
                 reinterpret_cast<void(__thiscall*)(void*, void*, int)>(fnAddToggle)(scr, w, 1);
                 ++advRows;
             }
         };
-        auto slider = [scr](void** vt)
+        auto slider = [scr](void** vt, const CamRowAt* pre = nullptr)
         {
             if (void* w = GameMalloc(0x98))
             {
                 reinterpret_cast<void(__thiscall*)(void*, void*, void*, void*, void*, int)>(fnSliderCtor)(w, scr + 0xFC, scr + 0x10C, scr + 0x114, scr + 0x11C, 1);
                 *reinterpret_cast<void***>(w) = vt;
+                if (pre) camRows[w] = *pre;
                 reinterpret_cast<void(__thiscall*)(void*, void*, int)>(fnAddSlider)(scr, w, 1);
                 ++advRows;
             }
         };
-        if (ctrlPage)   // Options > Controller: the bindings, then the pad's settings
+        auto button = [scr](void** vt)
         {
             if (void* w = GameMalloc(0x38))
             {
                 reinterpret_cast<void(__thiscall*)(void*, void*, void*, int)>(fnButtonCtor)(w, scr + 0xFC, scr + 0x10C, 1);
-                *reinterpret_cast<void***>(w) = bindVtbl;
+                *reinterpret_cast<void***>(w) = vt;
                 reinterpret_cast<int(__thiscall*)(void*, void*)>(fnFeAddDefault)(scr, w);
                 ++advRows;
             }
+        };
+        auto cam = [&toggle, &slider](const CamRow& r, int c)
+        {
+            const CamRowAt at = { &r, c };
+            if (r.toggle) toggle(camToggleVtbl, &at); else slider(camSliderVtbl, &at);
+        };
+        camRows.clear();
+        if (page == PAGE_CONTROLLER)   // Options > Controller: the bindings, then the pad's settings
+        {
+            button(bindVtbl);
             toggle(iconsVtbl); slider(deadLVtbl); slider(deadRVtbl);
             toggle(rumbleVtbl); slider(rumbleStrVtbl); slider(rumbleTrgVtbl); slider(resistVtbl); toggle(gyroVtbl);
         }
-        else            // Display > Advanced: picture and timing, the HUD (only with FixHUD: the HUD layout hooks)
+        else if (page == PAGE_FOV)      // base FOV always; the widening only with Dynamic FOV on
+        {
+            for (int c = 0; c < kCamCount; ++c)
+            {
+                cam(kFovBase, c);
+                if (DynFovEnabled()) { cam(kFovDyn, c); cam(kFovWiden, c); }
+            }
+            if (DynFovEnabled()) { cam(kFovFull, 0); cam(kFovSmooth, 0); cam(kFovDip, 0); cam(kFovDipAmt, 0); }
+        }
+        else if (page == PAGE_SHAKE)
+        {
+            for (int c = 0; c < kCamCount; ++c) { cam(kShakeOn, c); cam(kShakeAmt, c); }
+            cam(kShakeFull, 0); cam(kShakeFreq, 0); cam(kShakeIdle, 0);
+        }
+        else            // Display > Advanced: picture and timing, the camera, the HUD (only with FixHUD: the HUD layout hooks)
         {
             displays = ListDisplays();
             if (nModePending < 0) { nModePending = WindowedModeAtStart(); nMonitorPending = MonitorAtStart(); }
             if (nScalePending < 0) { CIniReader ini(WSF_INI); nScalePending = std::clamp(ini.ReadInteger("DISPLAY", "RenderScale", 100) / 25 * 25, 100, 200); }
             toggle(modeVtbl); toggle(monitorVtbl); toggle(scaleVtbl);
             toggle(gammaVtbl); toggle(fpsVtbl); toggle(pacingVtbl); toggle(smaaVtbl);
-            if (DynFovAvailable()) { toggle(dynFovVtbl); toggle(shakeVtbl); }
+            fovRow = shakeRow = shakeSetRow = 0;
+            if (DynFovAvailable())
+            {
+                toggle(dynFovVtbl); button(fovSubVtbl); fovRow = advRows;
+                toggle(shakeVtbl); shakeRow = advRows;
+                if (CamShakeEnabled()) { button(shakeSubVtbl); shakeSetRow = advRows; }
+            }
             if (HudLayoutActive()) { slider(hudScaleVtbl); slider(hudSafeVtbl); }
         }
         const uint32_t player = reinterpret_cast<uint32_t(__cdecl*)(const char*)>(fnHashUpper)(playerName);
         reinterpret_cast<void(__cdecl*)(void*)>(fnSetInvisible)(reinterpret_cast<void*(__cdecl*)(const char*, uint32_t)>(fnFindObject)(customizePkg, player));
     }
-    // NotificationMessage (slot 2): Back returns to the Display page this page was opened from.
-    // On the Controller page Back returns to the Options main menu, and "Bindings" opens the controls page.
-    // Everything else is handled as on the Customize page.
-    void __fastcall AdvNotify(uint8_t* scr, void*, uint32_t msg, void* obj, uint32_t a, uint32_t b)
+    void Header(uint8_t* scr)
     {
-        if (ctrlPage && msg == FORWARD_END)
+        void* str = FindString(*reinterpret_cast<const char**>(scr + 4), HEADER_TEXT);
+        if (page == PAGE_ADVANCED) SetLanguageHash(str, WORD_ADVANCED);
+        else Printf(str, "%s", page == PAGE_CONTROLLER ? "Controller" : page == PAGE_FOV ? "FOV Settings" : "Camera Shake Settings");
+    }
+    // The game's own rebuild of an options page (UIOptionsScreen sends it, 0x49C85E): the base removes every row and
+    // runs Setup again (0x556332). Then the scroll bar gets the new length and the cursor goes to the given row.
+    constexpr uint32_t REBUILD = 0xAF0BBD92;
+    void Rebuild(uint8_t* scr, Page p, int row)
+    {
+        page = p;
+        reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnBaseNotify)(scr, REBUILD, nullptr, 0, 0);
+        Header(scr);
+        reinterpret_cast<void(__thiscall*)(void*, int, int, int)>(fnScrollUpdate)(scr + 0x6C, 8, advRows, 1);
+        reinterpret_cast<void(__thiscall*)(void*, int)>(fnSetInitialOption)(scr, std::clamp(row, 1, std::max(advRows, 1)));
+    }
+
+    // The Advanced and Controller pages as the game's Customize page, except for where Back leads:
+    //  - Advanced page: back to the Display page it was opened from.
+    //  - Controller page: back to the Options main menu. "Bindings" opens the controls page.
+    void NotifyAsGame(uint8_t* scr, uint32_t msg, void* obj, uint32_t a, uint32_t b)
+    {
+        auto base = [&]() { reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnBaseNotify)(scr, msg, obj, a, b); };
+        const uint32_t why = *reinterpret_cast<uint32_t*>(scr + 0x138);
+        if (page == PAGE_CONTROLLER && msg == FORWARD_END && (why == PAD_BACK || why == Button_Pressed))
         {
-            const uint32_t why = *reinterpret_cast<uint32_t*>(scr + 0x138);
-            if (why == PAD_BACK || why == Button_Pressed)
-            {
-                reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnBaseNotify)(scr, msg, obj, a, b);
-                SwitchPackages(*reinterpret_cast<const char**>(scr + 4), why == PAD_BACK ? optionsMainPkg : controlsPkg);
-                return;
-            }
+            base();
+            SwitchPackages(*reinterpret_cast<const char**>(scr + 4), why == PAD_BACK ? optionsMainPkg : controlsPkg);
+            return;
         }
-        if (msg == FORWARD_END && *reinterpret_cast<uint32_t*>(scr + 0x138) == PAD_BACK && returnPkg[0])
+        if (msg == FORWARD_END && why == PAD_BACK && returnPkg[0])
         {
-            reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnBaseNotify)(scr, msg, obj, a, b);
+            base();
             focusAdvRow = true;
             SwitchPackages(*reinterpret_cast<const char**>(scr + 4), returnPkg);
             return;
         }
         reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnCustomizeNotify)(scr, msg, obj, a, b);
+    }
+    // On Back the package fades the screen out (script FADE_OUT on the root object, 0x49C5D8).
+    // When the fade ends (FORWARD_END) and Back is the stored reason, the game leaves the page.
+    constexpr uint32_t ROOT_OBJ = 0x47FF4E7C, FADE_OUT = 0xDE6EFF34;
+    uintptr_t fnSetScript = 0;            // 0x537C60 FEngSetScript(pkg, object, script, restart)
+    uint32_t idleScript = 0;              // the root's script while the page is shown
+    uint32_t RootScript()                 // FEObject +0x54: current script, script +0x30: its name hash
+    {
+        const uint8_t* root = reinterpret_cast<const uint8_t*(__cdecl*)(const char*, uint32_t)>(fnFindObject)(customizePkg, ROOT_OBJ);
+        const uint8_t* cur = root ? *reinterpret_cast<const uint8_t* const*>(root + 0x54) : nullptr;
+        return cur ? *reinterpret_cast<const uint32_t*>(cur + 0x30) : 0;
+    }
+    void ShowAgain()                      // stops a running fade-out and shows the page again
+    {
+        if (fnSetScript && idleScript && RootScript() == FADE_OUT)
+            reinterpret_cast<void(__cdecl*)(const char*, uint32_t, uint32_t, bool)>(fnSetScript)(customizePkg, ROOT_OBJ, idleScript, true);
+    }
+    // NotificationMessage (slot 2)
+    //  - FOV / Camera Shake page: Back returns to the Advanced page at once, the cursor on the row that opened it.
+    //    The stored reason is cleared and the fade-out is undone, so the page is not left.
+    //  - A row that asked for another page (pendingPage) gets it after the message, since the rebuild deletes the row.
+    //  - Everything else goes to NotifyAsGame.
+    void __fastcall AdvNotify(uint8_t* scr, void*, uint32_t msg, void* obj, uint32_t a, uint32_t b)
+    {
+        if (const uint32_t s = RootScript(); s && s != FADE_OUT) idleScript = s;
+        uint32_t& why = *reinterpret_cast<uint32_t*>(scr + 0x138);   // the stored reason, set by the base on Back and press
+        if ((page == PAGE_FOV || page == PAGE_SHAKE) && msg == PAD_BACK)
+        {
+            reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(fnBaseNotify)(scr, msg, obj, a, b);
+            Rebuild(scr, PAGE_ADVANCED, page == PAGE_FOV ? fovRow : shakeSetRow);
+            why = 0;
+            ShowAgain();
+            return;
+        }
+        if (msg == FORWARD_END && why == 0 && RootScript() == FADE_OUT)   // the fade-out started only after that Back
+        {
+            ShowAgain();
+            return;
+        }
+        pendingPage = -1;
+        NotifyAsGame(scr, msg, obj, a, b);
+        if (pendingPage >= 0)
+        {
+            const Page p = static_cast<Page>(pendingPage);
+            pendingPage = -1;
+            Rebuild(scr, p, pendingRow);
+        }
     }
     // ScreenFactory creator of UI_PC_Customize_Options.fng. Builds the fix's screen right after the Advanced button was pressed,
     // or when the Options main menu's "Controller" (entry 4) opens it. The game opens the Customize page only for entry 1.
@@ -824,7 +1015,7 @@ namespace OM
         const bool ctrl = pOptionIndex && *pOptionIndex == 4;
         if (!advPending && !ctrl) return reinterpret_cast<void*(__cdecl*)(void*)>(fnOrigCreate)(data);
         advPending = false;
-        ctrlPage = ctrl;
+        page = ctrl ? PAGE_CONTROLLER : PAGE_ADVANCED;
         uint8_t* s = static_cast<uint8_t*>(GameMalloc(0x14C));
         if (!s) return nullptr;
         // as the game's ctor 0x4CF660
@@ -833,8 +1024,7 @@ namespace OM
         *reinterpret_cast<int*>(s + 0x134) = 8;
         AdvSetup(s, nullptr);
         const char* pkg = *reinterpret_cast<const char**>(s + 4);
-        if (ctrlPage) Printf(FindString(pkg, HEADER_TEXT), "%s", "Controller");
-        else SetLanguageHash(FindString(pkg, HEADER_TEXT), WORD_ADVANCED);
+        Header(s);
         reinterpret_cast<void(__thiscall*)(void*, int, int, int)>(fnScrollUpdate)(s + 0x6C, 8, advRows, 1);
         reinterpret_cast<void(__thiscall*)(void*, int)>(fnSetInitialOption)(s, 0);
         if (fnPlatformCall && *pPlatform == 8)
@@ -981,6 +1171,8 @@ public:
                 fnBaseNotify = injector::GetBranchDestination(n).as_int();                                               // 0x556020
                 fnSwitchPackages = injector::GetBranchDestination(n + 0x3A).as_int();                                    // 0x537980
                 fnCustomizeNotify = reinterpret_cast<uintptr_t>(gameScreen[2]);                                          // 0x49C540
+                if (n[0x89] == 0xE8 && *reinterpret_cast<uint32_t*>(n + 0x7F) == FADE_OUT)                              // 0x49C5E3
+                    fnSetScript = injector::GetBranchDestination(n + 0x89).as_int();                                     // 0x537C60
                 uint8_t* fd = pFeDisplay.get_first<uint8_t>();
                 fnButtonCtor = injector::GetBranchDestination(fd + 0x34).as_int();                                       // 0x51DFC0
                 void** gameButton = *reinterpret_cast<void***>(fd + 0x3B);                                               // 0x792060 Customize
@@ -1037,6 +1229,11 @@ public:
             };
             for (int i = 0; i < 16; ++i) bindVtbl[i] = buttonVtbl[i];
             bindVtbl[1] = reinterpret_cast<void*>(&BindAct); bindVtbl[3] = reinterpret_cast<void*>(&BindDraw);
+            for (int i = 0; i < 16; ++i) fovSubVtbl[i] = shakeSubVtbl[i] = buttonVtbl[i];
+            fovSubVtbl[1] = reinterpret_cast<void*>(&SubAct<PAGE_FOV>); fovSubVtbl[3] = reinterpret_cast<void*>(&SubDraw<PAGE_FOV>);
+            shakeSubVtbl[1] = reinterpret_cast<void*>(&SubAct<PAGE_SHAKE>); shakeSubVtbl[3] = reinterpret_cast<void*>(&SubDraw<PAGE_SHAKE>);
+            copyToggle(camToggleVtbl, reinterpret_cast<void*>(&CamToggleAct), reinterpret_cast<void*>(&CamToggleDraw));
+            copySlider(camSliderVtbl, reinterpret_cast<void*>(&CamSliderAct), reinterpret_cast<void*>(&CamSliderDraw), reinterpret_cast<void*>(&CamSliderInit));
             copyToggle(iconsVtbl, reinterpret_cast<void*>(&IconsAct), reinterpret_cast<void*>(&IconsDraw));
             copyToggle(rumbleVtbl, reinterpret_cast<void*>(&RumbleAct), reinterpret_cast<void*>(&RumbleDraw));
             copySlider(deadLVtbl, reinterpret_cast<void*>(&DeadAct<0>), reinterpret_cast<void*>(&DeadDraw<0>), reinterpret_cast<void*>(&DeadInit<0>));
@@ -1057,7 +1254,7 @@ public:
             uint8_t* pa = pPauseDisplay.get_first<uint8_t>(0x96);                                                        // 0x4C38CB
             fnPauseAddDefault = injector::GetBranchDestination(pa).as_int();
             injector::MakeCALL(pa, PauseAddDefault, true);
-            DiagNote("OptionsMenu: Advanced page (Display Mode, Monitor, Render Scale, Gamma, FPS Limit, Frame Pacing, SMAA, Dynamic FOV, Camera Shake, HUD Size, HUD Safe Zone) from the Display options, front end and pause");
+            DiagNote("OptionsMenu: Advanced page (Display Mode, Monitor, Render Scale, Gamma, FPS Limit, Frame Pacing, SMAA, Dynamic FOV + FOV Settings, Camera Shake + its settings, HUD Size, HUD Safe Zone) from the Display options, front end and pause");
 
             // ---- The Controller page: Options main menu entry 4 opens it instead of the controls page,
             // and the controls page's Back returns to it (v1.2: the two package pushes and the entry variable are checked).
