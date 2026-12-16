@@ -171,6 +171,33 @@ namespace SkipIntro
             if (*reinterpret_cast<const uintptr_t*>(s) == kHandler)   // another plugin's handler stays
                 injector::WriteMemory<uintptr_t>(s, reinterpret_cast<uintptr_t>(&Handler), true);
     }
+
+    // SkipIntro = 2, as in ThirteenAG's widescreen fix: no intro at all.
+    //  - Each intro screen's constructor hands its movie file name to the movie object (FEngSetMovieName 0x50C9B0).
+    //  - With a file that does not exist the screen has nothing to play and ends at once.
+    //  - Opening FMV, EA logo, PSA and THX logo. Each site is patched only if it pushes the expected name.
+    void InstallNoIntro()
+    {
+        static constexpr const char* kNone = "SkipThis";
+        int done = 0;
+        auto skip = [&](uint8_t* push, const char* name)
+        {
+            if (push[0] != 0x68 || strcmp(*reinterpret_cast<const char* const*>(push + 1), name) != 0) return;
+            injector::WriteMemory<const char*>(push + 1, kNone, true);
+            ++done;
+        };
+        auto screens = hook::pattern("8B F1 50 89 74 24 08 E8 ? ? ? ? 8B 46 04 68 ? ? ? ? 68 ? ? ? ? 50");   // 0x4A887B, 0x4A894B
+        for (size_t i = 0; i < screens.size(); ++i)
+        {
+            skip(screens.get(i).get<uint8_t>(15), "FMVOpening");
+            skip(screens.get(i).get<uint8_t>(15), "ealogo");
+        }
+        auto psa = hook::pattern("C7 06 ? ? ? ? E8 ? ? ? ? 8B 46 04 68 ? ? ? ? 68 ? ? ? ? 50");             // 0x4A8B65
+        if (psa.size() == 1) skip(psa.get_first<uint8_t>(14), "PSA");
+        auto thx = hook::pattern("56 57 8B F1 50 89 74 24 0C E8 ? ? ? ? 68 ? ? ? ? 33 C0");                  // 0x4A8CDC
+        if (thx.size() == 1) skip(thx.get_first<uint8_t>(14), "THX_logo");
+        DiagNote("SkipIntro: %d of 4 intro movies skipped", done);
+    }
 }
 
 class Misc
@@ -182,10 +209,11 @@ public:
         WFP::onInitEvent() += []()
         {
             CIniReader iniReader(WSF_INI);
-            bool bSkipIntro = iniReader.ReadInteger("GENERAL", "SkipIntro", 0) != 0;
+            const int nSkipIntro = iniReader.ReadInteger("GENERAL", "SkipIntro", 0);
             bool bNoOpticalDriveFix = iniReader.ReadInteger("GENERAL", "NoOpticalDriveFix", 1) != 0;
 
-            if (bSkipIntro) SkipIntro::Install();   // the logos can be skipped with a button
+            if (nSkipIntro == 2) SkipIntro::InstallNoIntro();       // no intro at all
+            else if (nSkipIntro != 0) SkipIntro::Install();         // the logos can be skipped with a button
             FERate::Install();
             SoundGates::Install();
             StartChecks::Install();

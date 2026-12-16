@@ -150,6 +150,7 @@ namespace DG
         { "controller", "gyrosteering", "controller", "gyrosteering" },
         { "controller", "gyrorange", "controller", "gyrorange" },
         { "controller", "gyrodeadzone", "controller", "gyrodeadzone" },
+        { "camera", "fixedhoodcam", "camera", "fixedhoodcam" },
         { "camera", "hoodhorizonlock", "camera", "hoodhorizonlock" },
         { "camera", "hoodcenterengine", "camera", "hoodcenterengine" },
         { "dynamiccamera", "dynamicfov", "dynamiccamera", "dynamicfov" },

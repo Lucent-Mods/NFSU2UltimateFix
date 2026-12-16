@@ -4,7 +4,7 @@
 static const char* kDefaultIni = R"INI([GENERAL]
 Language = 
 ; "English US", "English UK", "French", "German", "Italian", "Spanish", "Swedish", "Danish", "Dutch", "Korean", "Chinese (Traditional)", "English China", "Japanese", "Thai"
-SkipIntro = 1                            ; Lets a button (Enter / Space / A / Start) skip the EA and THX logos at start. 0 = they always play
+SkipIntro = 1                            ; Intro at start: 1 = a button (Enter / Space / A / Start) skips the EA and THX logos | 2 = no intro at all | 0 = it always plays
 NoOpticalDriveFix = 1                    ; The game starts without a disc drive. 0 = the game checks for one
 
 [DISPLAY]
@@ -85,7 +85,8 @@ GyroRange = 40                           ; Gyro steering: degrees of tilt for fu
 GyroDeadzone = 2                         ; Gyro steering: degrees of tilt around the middle that do nothing
 
 [CAMERA]
-HoodHorizonLock = 0                      ; Hood camera (fixed to the car): 1 = the horizon stays level | 0 = the camera rolls with the car
+FixedHoodCam = 1                         ; Hood camera: 1 = fixed to the car, no sway | 0 = the game's hood camera that sways with the car
+HoodHorizonLock = 0                      ; Fixed hood camera: 1 = the horizon stays level | 0 = the camera rolls with the car
 HoodCenterEngine = 1                     ; Hood camera: your engine sounds from the front instead of from behind
 
 [DYNAMICCAMERA]

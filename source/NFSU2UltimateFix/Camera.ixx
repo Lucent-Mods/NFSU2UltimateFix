@@ -57,14 +57,17 @@ static constexpr auto HideCursorDuration = std::chrono::milliseconds(100);
 TimePoint LastCameraInputTime = {};
 uint8_t bLookBehind = 0;
 uint32_t nCameraMode = 0;
-// Fixed hood camera (always on, based on tnecul's NFSU2FixedHoodCam, CC0)
+// Fixed hood camera (FixedHoodCam = 1, based on tnecul's NFSU2FixedHoodCam, CC0)
 //  - EA's hood camera follows the car with lag in position and rotation, so the hood wobbles in the picture.
+//    FixedHoodCam = 0 keeps it that way.
 //  - On the camera mover's look-at call (0x453B44, hooked below) the hood mount is taken once from EA's own
 //    camera position, in car space (car +0x50 position, +0x90 forward / right / up rows).
 //  - From then on the camera is rebuilt from the car alone, so it sits rigid on the body.
+//  - The mount keeps no side offset or side angle, so switching to the hood view in a turn does not lock it into the turn.
+//  - While looking behind (mover +0x51) EA's own view is used.
 //  - HoodHorizonLock = 1 keeps the horizon level (world up) instead of rolling with the car.
 //  - HoodCenterEngine centres the player's engine pan in the hood view (pan update 0x45DE60 -> [0x82BB80],
-//    player object +0xD0 == 0). Without it the engine sound sits behind the camera.
+//    player object +0xD0 == 0). Without it the engine sound sits behind the camera. Works with either hood camera.
 namespace HOOD
 {
     bool bAvailable = false, bHorizonLock = false, bCenterEngine = true;
@@ -88,6 +91,8 @@ namespace HOOD
         // Only the player's own hood view. A mirror or another mover passing the same call keeps EA's camera.
         const uint8_t* mover = curMover;
         if (!mover || mover != PlayerMover() || *reinterpret_cast<const int*>(mover + 0x4C) != 4) { if (mover == PlayerMover()) mountMover = nullptr; return; }
+        // Look behind: EA turns the hood view around (eye and target mirrored). That view stays EA's.
+        if (*(mover + 0x51)) return;
         const uint8_t* car = *reinterpret_cast<uint8_t* const*>(mover + 0x2C);
         if (!car) return;
         const float* pos = reinterpret_cast<const float*>(car + 0x50);
@@ -96,12 +101,14 @@ namespace HOOD
         Norm(f); Norm(r); Norm(u);
         if (mountMover != mover)                       // take the mount in car space, once per hood view
         {
+            // EA's eye and target include a sway from the car's motion (SetDesired 0x44DE90). In a turn it pushes
+            // both sideways, so the side part is dropped: the hood view sits on the car's centre line, looking ahead.
             const float o[3] = { from[0] - pos[0], from[1] - pos[1], from[2] - pos[2] };
-            off[0] = Dot(o, f); off[1] = Dot(o, r); off[2] = Dot(o, u);
+            off[0] = Dot(o, f); off[1] = 0.0f; off[2] = Dot(o, u);
             float d[3] = { to[0] - from[0], to[1] - from[1], to[2] - from[2] };
             dist = sqrtf(Dot(d, d));
             if (dist < 1e-3f) dist = 10.0f;
-            dir[0] = Dot(d, f); dir[1] = Dot(d, r); dir[2] = Dot(d, u);
+            dir[0] = Dot(d, f); dir[1] = 0.0f; dir[2] = Dot(d, u);
             Norm(dir);
             if (!dir[0] && !dir[1] && !dir[2]) dir[0] = 1.0f;
             mountMover = mover;
@@ -534,24 +541,31 @@ public:
                          hooked ? "on" : "NOT (the projection call / POV table is not the game's v1.2 code)", dynOn ? "on" : "off", shakeOn ? "on" : "off", dipOn ? "on" : "off");
             }
 
-            // CubicCameraMover::Update's look-at call: fixed hood camera always, mouse look only with [MOUSELOOK] MouseLook.
+            // CubicCameraMover::Update's look-at call: fixed hood camera with FixedHoodCam, mouse look with [MOUSELOOK] MouseLook.
             auto pattern = hook::pattern("E8 ? ? ? ? 8B 4E ? 8D 84 24 ? ? ? ? 50 51");
             hb_eCreateLookAtMatrix.fun = injector::MakeCALL(pattern.get_first(), eCreateLookAtMatrix, true).get();
 
-            // Fixed hood camera: only if the look-at call above is the camera mover's (0x453B44, v1.2).
+            // Hood camera: only if the look-at call above is the camera mover's (0x453B44, v1.2).
             HOOD::bHorizonLock = iniReader.ReadInteger("CAMERA", "HoodHorizonLock", 0) != 0;
             HOOD::bCenterEngine = iniReader.ReadInteger("CAMERA", "HoodCenterEngine", 1) != 0;
-            if (GetModuleHandleA("NFSU2FixedHoodCam.asi"))
-                DiagNote("Camera: fixed hood camera OFF - NFSU2FixedHoodCam.asi is loaded (it does the same)");
-            else if (pattern.get_first<uint8_t>() == reinterpret_cast<uint8_t*>(0x453B44))
+            const bool fixedHood = iniReader.ReadInteger("CAMERA", "FixedHoodCam", 1) != 0;
+            if (pattern.get_first<uint8_t>() != reinterpret_cast<uint8_t*>(0x453B44))
+                DiagNote("Camera: fixed hood camera OFF - the camera mover's look-at call is not the game's v1.2 code");
+            else
             {
-                HOOD::bAvailable = true;
+                if (!fixedHood)
+                    DiagNote("Camera: fixed hood camera off (FixedHoodCam = 0)");
+                else if (GetModuleHandleA("NFSU2FixedHoodCam.asi"))
+                    DiagNote("Camera: fixed hood camera OFF - NFSU2FixedHoodCam.asi is loaded (it does the same)");
+                else
+                {
+                    HOOD::bAvailable = true;
+                    DiagNote("Camera: fixed hood camera on (horizon %s)", HOOD::bHorizonLock ? "level" : "rolls with the car");
+                }
                 auto pan = hook::pattern("83 EC 14 A1 ? ? ? ? D9 40 04 D9 41 78 D8 20");                               // 0x45DE60
                 if (pan.size() == 1) HOOD::shPan = safetyhook::create_inline(pan.get_first(), HOOD::PanHook);
-                DiagNote("Camera: fixed hood camera on (horizon %s, engine centred in the hood view %s)",
-                         HOOD::bHorizonLock ? "level" : "rolls with the car", HOOD::shPan ? (HOOD::bCenterEngine ? "on" : "off") : "NOT FOUND");
+                DiagNote("Camera: engine centred in the hood view %s", HOOD::shPan ? (HOOD::bCenterEngine ? "on" : "off") : "NOT FOUND");
             }
-            else DiagNote("Camera: fixed hood camera OFF - the camera mover's look-at call is not the game's v1.2 code");
 
             bMouseLook = iniReader.ReadInteger("MOUSELOOK", "MouseLook", 0) != 0;
             if (!bMouseLook)
