@@ -201,8 +201,6 @@ namespace CM
         return s;
     }
 
-    bool Bytes(uintptr_t at, std::initializer_list<uint8_t> b) { return std::equal(b.begin(), b.end(), reinterpret_cast<const uint8_t*>(at)); }
-
     void Install()
     {
         InputInstall();
@@ -218,7 +216,8 @@ namespace CM
                         injector::GetBranchDestination(0x4ED009).as_int() == kRedraw &&
                         injector::GetBranchDestination(kArrowClickL).as_int() == kDeviceChange && injector::GetBranchDestination(kArrowClickR).as_int() == kDeviceChange &&
                         Bytes(kArrowClickL - 7, { 0x68, 0x9E, 0x40, 0x20, 0x91, 0x8B, 0xCE }) && Bytes(kArrowClickR - 7, { 0x68, 0xF1, 0x1B, 0x97, 0xB5, 0x8B, 0xCE }) &&
-                        Bytes(kSetVisible, { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x74, 0x49 });
+                        Bytes(kSetVisible, { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x74, 0x49 }) &&
+                        Bytes(0x4F9863, { 0x8B, 0xBA, 0x7C, 0x4F, 0x87, 0x00 });   // mov edi, [edx + 0x874F7C]: the wait flag (pWaitFlag)
         if (!ok) { DiagNote("ControlsMenu: OFF - the controls page is not the game's v1.2 code (another plugin?)"); return; }
 
         for (int i = 0; i < 16; ++i) dataVtbl[i] = reinterpret_cast<void**>(kDataVtbl)[i];

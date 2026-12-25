@@ -6,6 +6,7 @@ module;
 export module Resolution;
 
 import ComVars;
+import Diagnostics;
 import Windowed;
 
 struct Res
@@ -243,6 +244,7 @@ export std::pair<int, int> GetChosenRes()
 export float GetAspectRatio()
 {
     auto [Width, Height] = GetRes();
+    if (Width <= 0 || Height <= 0) std::tie(Width, Height) = GetChosenRes();   // before the first resolution event: the chosen size, not 0 / 0
     return static_cast<float>(Width) / static_cast<float>(Height);
 }
 
@@ -262,121 +264,153 @@ public:
                 dwSupportedResolutionsArray.push_back(1);
             }
 
-            auto pattern = hook::pattern("8B 0C 85 ? ? ? ? 85 C9 75 ? 85 C0");
-            auto pSupportedResolutionsArray = *pattern.get_first<void*>(3);
-
-            pattern = hook::pattern("8B 0C 85 ? ? ? ? 85 C9 75 ? 85 C0");
-            injector::AdjustPointer(pattern.get_first(), dwSupportedResolutionsArray.data(), pSupportedResolutionsArray, pSupportedResolutionsArray);
-
-            pattern = hook::pattern("8B 0C 85 ? ? ? ? 85 C9 75 ? 48");
-            injector::AdjustPointer(pattern.get_first(), dwSupportedResolutionsArray.data(), pSupportedResolutionsArray, pSupportedResolutionsArray);
-
-            pattern = find_pattern("C6 05 ? ? ? ? ? ? ? FF 50", "C6 05 ? ? ? ? ? 8B 14 85");
-            DALOptions::byte_8709D1 = *pattern.get_first<uint8_t*>(2);
-
-            pattern = find_pattern("8B 54 24 ? 81 FA ? ? ? ? A1 ? ? ? ? 56", "8B 44 24 ? 3D ? ? ? ? 75 ? A1");
-            DALOptions::shIncScreenRes = safetyhook::create_inline(pattern.get_first(), DALOptions::IncScreenRes);
-
-            pattern = hook::pattern("89 35 ? ? ? ? A1 ? ? ? ? 89 35");
-            injector::MakeNOP(pattern.get_first(), 6, true);
-
-            pattern = hook::pattern("89 35 ? ? ? ? E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? A1");
-            injector::MakeNOP(pattern.get_first(), 6, true);
-
-            pattern = hook::pattern("89 35 ? ? ? ? E8 ? ? ? ? 81 3D");
-            injector::MakeNOP(pattern.get_first(), 6, true);
-
-            pattern = hook::pattern("A1 ? ? ? ? 83 F8 ? 0F 87 ? ? ? ? FF 24 85 ? ? ? ? 8B 44 24");
-            shsub_5BF610 = safetyhook::create_inline(pattern.get_first(), GetRacingResolution);
-
-            // exclusive fullscreen only (a window mode needs a restart to leave; Windowed.ixx hooks the same function for RenderScale)
-            if (CIniReader(WSF_INI).ReadInteger("DISPLAY", "WindowedMode", 0) == 0)
+            // The resolution list replaces the game's; every site must be there, otherwise the game keeps its own list.
+            auto pSupported = hook::pattern("8B 0C 85 ? ? ? ? 85 C9 75 ? 85 C0");
+            auto pSupported2 = hook::pattern("8B 0C 85 ? ? ? ? 85 C9 75 ? 48");
+            auto pChanged = FindCounted("C6 05 ? ? ? ? ? ? ? FF 50", "C6 05 ? ? ? ? ? 8B 14 85");      // counted in full once (chk.Counted)
+            auto pIncRes = FindCounted("8B 54 24 ? 81 FA ? ? ? ? A1 ? ? ? ? 56", "8B 44 24 ? 3D ? ? ? ? 75 ? A1");
+            auto pStore1 = hook::pattern("89 35 ? ? ? ? A1 ? ? ? ? 89 35");
+            auto pStore2 = hook::pattern("89 35 ? ? ? ? E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? A1");
+            auto pStore3 = hook::pattern("89 35 ? ? ? ? E8 ? ? ? ? 81 3D");
+            auto pGetRes = hook::pattern("A1 ? ? ? ? 83 F8 ? 0F 87 ? ? ? ? FF 24 85 ? ? ? ? 8B 44 24");
+            auto pLangHash = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 83 C4 ? 83 F8 ? 77 ? FF 24 85 ? ? ? ? 8B 4E");
+            auto pSetString = hook::pattern("E8 ? ? ? ? 5F 81 C4");
+            auto pResText = hook::pattern("56 8B F1 8B 46 ? 68 ? ? ? ? 50 E8 ? ? ? ? A1 ? ? ? ? 83 C4 ? 83 F8 ? 77");
+            auto pRegSet = hook::pattern("6A ? 68 ? ? ? ? 6A ? 6A ? 68 ? ? ? ? 52 FF D6 8B 44 24 ? 6A ? 68 ? ? ? ? 6A");
+            auto pRegGet = hook::pattern("8B 44 24 ? 8D 4C 24 ? 51 68 ? ? ? ? 8D 54 24 ? 52 6A ? 68 ? ? ? ? 50 89 7C 24 ? 89 7C 24 ? FF D6 8B 44 24 ? 8D 4C 24 ? 51 68 ? ? ? ? 8D 54 24 ? 52 6A ? 68 ? ? ? ? 50 89 7C 24 ? 89 7C 24 ? FF D6 8B 4C 24");
+            auto pAfterChange = hook::pattern("E8 ? ? ? ? C6 05 ? ? ? ? ? 39 3D");
+            auto pWndProc = hook::pattern("C7 44 24 ? ? ? ? ? 89 74 24 ? 89 74 24 ? FF D5");
+            PatternCheck chk("Resolution list");
+            chk.Need(pSupported, "supported resolutions"); chk.Need(pSupported2, "supported resolutions");
+            chk.Counted(pChanged, "resolution changed flag"); chk.Counted(pIncRes, "IncScreenRes"); chk.Need(pStore1, "resolution store");
+            chk.Need(pStore2, "resolution store"); chk.Need(pStore3, "resolution store"); chk.Need(pGetRes, "GetRacingResolution");
+            chk.Need(pLangHash, "FEngSetLanguageHash"); chk.Need(pSetString, "FEString::SetString"); chk.Need(pResText, "resolution text");
+            chk.Need(pRegSet, "resolution save", 8); chk.Need(pRegGet, "resolution load"); chk.Need(pAfterChange, "resolution change");
+            chk.Need(pWndProc, "WndProc");
+            // An empty list would hand the game a null table and an index range of -1.
+            if (ResList.empty()) DiagNote("Resolution list: OFF - Windows lists no display modes; the game keeps its own list");
+            else if (chk.Report())
             {
-                pattern = hook::pattern("57 33 C0 B9 0E 00 00 00 BF ? ? ? ? F3 AB A1 ? ? ? ? 33 FF 3B C7 74 23");   // 0x5B9A60 present parameters
-                if (pattern.size() == 1) shFillPresentParams = safetyhook::create_inline(pattern.get_first(), FillPresentParams);
-            }
+                auto pattern = pSupported;
+                auto pSupportedResolutionsArray = *pattern.get_first<void*>(3);
 
-            pattern = hook::pattern("E8 ? ? ? ? 8B 4C 24 ? 83 C4 ? 50 51 E8 ? ? ? ? 8B 47");
-            shGetLocalizedString = safetyhook::create_inline(injector::GetBranchDestination(pattern.get_first()).as_int(), GetLocalizedString);
+                injector::AdjustPointer(pattern.get_first(), dwSupportedResolutionsArray.data(), pSupportedResolutionsArray, pSupportedResolutionsArray);
 
-            pattern = hook::pattern("E8 ? ? ? ? 83 C4 ? 84 C0 8D 84 24");
-            shGetLocalizedWideString = safetyhook::create_inline(injector::GetBranchDestination(pattern.get_first()).as_int(), GetLocalizedWideString);
+                pattern = pSupported2;
+                injector::AdjustPointer(pattern.get_first(), dwSupportedResolutionsArray.data(), pSupportedResolutionsArray, pSupportedResolutionsArray);
 
-            pattern = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 83 C4 ? 83 F8 ? 77 ? FF 24 85 ? ? ? ? 8B 4E");
-            DALLangHash::FEngSetLanguageHash = (decltype(DALLangHash::FEngSetLanguageHash))injector::GetBranchDestination(pattern.get_first()).as_int();
+                pattern = pChanged;
+                DALOptions::byte_8709D1 = *pattern.get_first<uint8_t*>(2);
 
-            pattern = hook::pattern("E8 ? ? ? ? 5F 81 C4");
-            FEString::SetString = (decltype(FEString::SetString))injector::GetBranchDestination(pattern.get_first()).as_int();
+                pattern = pIncRes;
+                DALOptions::shIncScreenRes = safetyhook::create_inline(pattern.get_first(), DALOptions::IncScreenRes);
 
-            pattern = hook::pattern("56 8B F1 8B 46 ? 68 ? ? ? ? 50 E8 ? ? ? ? A1 ? ? ? ? 83 C4 ? 83 F8 ? 77");
-            DALLangHash::shGetLocg_RacingResolution = safetyhook::create_inline(pattern.get_first(), DALLangHash::GetLocg_RacingResolution);
+                pattern = pStore1;
+                injector::MakeNOP(pattern.get_first(), 6, true);
 
-            pattern = hook::pattern("6A ? 68 ? ? ? ? 6A ? 6A ? 68 ? ? ? ? 52 FF D6 8B 44 24 ? 6A ? 68 ? ? ? ? 6A");
-            static auto RacingResolutionSet = safetyhook::create_mid(pattern.count_hint(8).get(7).get<void*>(7), [](SafetyHookContext& regs)
-            {
-                int index = g_RacingResolution;
-                if (index >= 0 && index < (int)ResList.size())
+                pattern = pStore2;
+                injector::MakeNOP(pattern.get_first(), 6, true);
+
+                pattern = pStore3;
+                injector::MakeNOP(pattern.get_first(), 6, true);
+
+                pattern = pGetRes;
+                shsub_5BF610 = safetyhook::create_inline(pattern.get_first(), GetRacingResolution);
+
+                pattern = pLangHash;
+                DALLangHash::FEngSetLanguageHash = (decltype(DALLangHash::FEngSetLanguageHash))injector::GetBranchDestination(pattern.get_first()).as_int();
+
+                pattern = pSetString;
+                FEString::SetString = (decltype(FEString::SetString))injector::GetBranchDestination(pattern.get_first()).as_int();
+
+                pattern = pResText;
+                DALLangHash::shGetLocg_RacingResolution = safetyhook::create_inline(pattern.get_first(), DALLangHash::GetLocg_RacingResolution);
+
+                pattern = pRegSet;
+                static auto RacingResolutionSet = safetyhook::create_mid(pattern.count_hint(8).get(7).get<void*>(7), [](SafetyHookContext& regs)
                 {
-                    static int packed = 0;
-                    int width = ResList[index].width;
-                    int height = ResList[index].height;
-                    // Pack width and height as shorts into an int, and set sign bit as flag: (width << 16) | height | 0x80000000
-                    packed = (width << 16) | (height & 0xFFFF) | 0x80000000;
-                    *(int**)(regs.esp + 0) = &packed;
-                }
-            });
-
-            pattern = hook::pattern("8B 44 24 ? 8D 4C 24 ? 51 68 ? ? ? ? 8D 54 24 ? 52 6A ? 68 ? ? ? ? 50 89 7C 24 ? 89 7C 24 ? FF D6 8B 44 24 ? 8D 4C 24 ? 51 68 ? ? ? ? 8D 54 24 ? 52 6A ? 68 ? ? ? ? 50 89 7C 24 ? 89 7C 24 ? FF D6 8B 4C 24");
-            static auto RacingResolutionGet = safetyhook::create_mid(pattern.get_first(0), [](SafetyHookContext& regs)
-            {
-                int packed = g_RacingResolution;
-                int index = -1;
-                if (packed & 0x80000000) // Sign bit set, it's packed
-                {
-                    int width = (packed & 0x7FFF0000) >> 16;
-                    int height = packed & 0xFFFF;
-                    for (size_t i = 0; i < ResList.size(); ++i)
+                    int index = g_RacingResolution;
+                    if (index >= 0 && index < (int)ResList.size())
                     {
-                        if (ResList[i].width == width && ResList[i].height == height)
-                        {
-                            index = (int)i;
-                            break;
-                        }
+                        static int packed = 0;
+                        int width = ResList[index].width;
+                        int height = ResList[index].height;
+                        // Pack width and height as shorts into an int, and set sign bit as flag: (width << 16) | height | 0x80000000
+                        packed = (width << 16) | (height & 0xFFFF) | 0x80000000;
+                        *(int**)(regs.esp + 0) = &packed;
                     }
-                }
-                // If not packed or not found, default to desktop resolution index
-                if (index == -1)
+                });
+
+                pattern = pRegGet;
+                static auto RacingResolutionGet = safetyhook::create_mid(pattern.get_first(0), [](SafetyHookContext& regs)
                 {
-                    auto [deskW, deskH] = GetDesktopRes();
-                    for (size_t i = 0; i < ResList.size(); ++i)
+                    int packed = g_RacingResolution;
+                    int index = -1;
+                    if (packed & 0x80000000) // Sign bit set, it's packed
                     {
-                        if (ResList[i].width == deskW && ResList[i].height == deskH)
-                        {
-                            index = (int)i;
-                            break;
-                        }
-                    }
-                    // desktop size not in the list (custom resolution, odd scaling): the largest mode that fits the desktop,
-                    // else the largest mode, never the smallest
-                    for (int pass = 0; index == -1 && pass < 2; ++pass)
-                    {
-                        long long best = -1;
+                        int width = (packed & 0x7FFF0000) >> 16;
+                        int height = packed & 0xFFFF;
                         for (size_t i = 0; i < ResList.size(); ++i)
                         {
-                            const long long area = 1LL * ResList[i].width * ResList[i].height;
-                            if ((pass || (ResList[i].width <= deskW && ResList[i].height <= deskH)) && area > best) { best = area; index = (int)i; }
+                            if (ResList[i].width == width && ResList[i].height == height)
+                            {
+                                index = (int)i;
+                                break;
+                            }
                         }
                     }
-                    if (index == -1) index = 0;
-                }
-                g_RacingResolution = index;
-            });
+                    // If not packed or not found, default to desktop resolution index
+                    if (index == -1)
+                    {
+                        auto [deskW, deskH] = GetDesktopRes();
+                        for (size_t i = 0; i < ResList.size(); ++i)
+                        {
+                            if (ResList[i].width == deskW && ResList[i].height == deskH)
+                            {
+                                index = (int)i;
+                                break;
+                            }
+                        }
+                        // desktop size not in the list (custom resolution, odd scaling): the largest mode that fits the desktop,
+                        // else the largest mode, never the smallest
+                        for (int pass = 0; index == -1 && pass < 2; ++pass)
+                        {
+                            long long best = -1;
+                            for (size_t i = 0; i < ResList.size(); ++i)
+                            {
+                                const long long area = 1LL * ResList[i].width * ResList[i].height;
+                                if ((pass || (ResList[i].width <= deskW && ResList[i].height <= deskH)) && area > best) { best = area; index = (int)i; }
+                            }
+                        }
+                        if (index == -1) index = 0;
+                    }
+                    g_RacingResolution = index;
+                });
 
-            pattern = hook::pattern("E8 ? ? ? ? C6 05 ? ? ? ? ? 39 3D");
-            shsub_5D1C40 = safetyhook::create_inline(injector::GetBranchDestination(pattern.get_first()).as_int(), sub_5D1C40);
+                pattern = pAfterChange;
+                shsub_5D1C40 = safetyhook::create_inline(injector::GetBranchDestination(pattern.get_first()).as_int(), sub_5D1C40);
 
-            pattern = hook::pattern("C7 44 24 ? ? ? ? ? 89 74 24 ? 89 74 24 ? FF D5");
-            shWndProc = safetyhook::create_inline(*pattern.get_first<void*>(4), WndProc);
+                pattern = pWndProc;
+                shWndProc = safetyhook::create_inline(*pattern.get_first<void*>(4), WndProc);
+            }
+
+            auto pLocString = hook::pattern("E8 ? ? ? ? 8B 4C 24 ? 83 C4 ? 50 51 E8 ? ? ? ? 8B 47");
+            auto pLocWideString = hook::pattern("E8 ? ? ? ? 83 C4 ? 84 C0 8D 84 24");
+            PatternCheck strings("Resolution string hooks");
+            strings.Need(pLocString, "GetLocalizedString call"); strings.Need(pLocWideString, "GetLocalizedWideString call");
+            if (strings.Report())
+            {
+                shGetLocalizedString = safetyhook::create_inline(injector::GetBranchDestination(pLocString.get_first()).as_int(), GetLocalizedString);
+                shGetLocalizedWideString = safetyhook::create_inline(injector::GetBranchDestination(pLocWideString.get_first()).as_int(), GetLocalizedWideString);
+            }
+
+            // exclusive fullscreen only (a window mode needs a restart to leave; Windowed.ixx hooks the same function for RenderScale)
+            if (CIniReader(WSF_INI).ReadInteger("DISPLAY", "WindowedMode", 4) == 0)
+            {
+                auto pattern = hook::pattern("57 33 C0 B9 0E 00 00 00 BF ? ? ? ? F3 AB A1 ? ? ? ? 33 FF 3B C7 74 23");   // 0x5B9A60 present parameters
+                if (pattern.size() == 1 && *pattern.get_first<uint32_t>(9) == 0x86F870)                                    // mov edi, 0x86F870 (written below)
+                    shFillPresentParams = safetyhook::create_inline(pattern.get_first(), FillPresentParams);
+            }
 
             onResChange() += [](int Width, int Height)
             {

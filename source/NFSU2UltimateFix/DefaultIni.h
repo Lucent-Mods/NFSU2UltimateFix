@@ -74,13 +74,13 @@ StickButtonThreshold = 50                ; How far a stick must be pushed to cou
 TriggerButtonThreshold = 12              ; How far a trigger must be pulled to count as a button press (percent)
 KeyboardMode = 0                         ; 0 = keys read directly (lowest latency) | 1 = keys read once per frame
 ConfineMouse = 0                         ; 1 = keeps the mouse cursor inside the game window
-Rumble = 1                               ; Vibration from what the car does: crashes, scrapes, landings, nitrous, spinning and locking wheels (triggers on Xbox One / Series and DualSense). In the game: Options > Controller
+Rumble = 1                               ; Vibration from what the car does: crashes, scrapes, landings, nitrous, spinning and locking wheels (triggers on Xbox One / Series and DualSense; DualShock 4: motors only). In the game: Options > Controller
 RumbleStrength = 100                     ; Vibration strength in percent (0 - 200). In the game: Options > Controller
 TriggerRumble = 100                      ; Trigger vibration strength in percent (0 - 200). In the game: Options > Controller
-DualSense = 1                            ; PS5 controller (DualSense / Edge) over USB or Bluetooth: buttons, vibration, adaptive triggers, light bar, PlayStation button names. While it is connected the Xbox pad is not read: turn Steam Input off for the game
-LightbarColor = 0 200 170                ; DualSense light bar colour as red green blue (0 - 255 each). 0 200 170 = the game's turquoise
+DualSense = 1                            ; PS5 controller (DualSense / Edge) and PS4 controller (DualShock 4) over USB or Bluetooth: buttons, vibration, light bar, PlayStation button names, on the DualSense also adaptive triggers. While one is connected the Xbox pad is not read: turn Steam Input off for the game
+LightbarColor = 0 200 170                ; DualSense / DualShock 4 light bar colour as red green blue (0 - 255 each). 0 200 170 = the game's turquoise
 TriggerResistance = 4                    ; DualSense: resistance of R2 and L2 while driving, firmer towards the end of the travel (0 = off, 1 - 8). Where the triggers vibrate, the vibration takes over. In the game: Options > Controller
-GyroSteering = 0                         ; DualSense: steer by turning the controller like a steering wheel. Only while driving. In the game: Options > Controller
+GyroSteering = 0                         ; DualSense / DualShock 4: steer by turning the controller like a steering wheel. Only while driving. In the game: Options > Controller
 GyroRange = 40                           ; Gyro steering: degrees of tilt for full lock (negative = the other direction)
 GyroDeadzone = 2                         ; Gyro steering: degrees of tilt around the middle that do nothing
 

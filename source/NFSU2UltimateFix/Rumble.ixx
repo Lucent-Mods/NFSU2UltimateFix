@@ -30,7 +30,7 @@ import DualSense;
 //     - Right trigger: throttle pressed and a driven wheel spins or slides (Wheel.SlipVelocity > 0, Sliding).
 //     - Left trigger: brake / handbrake pressed and a wheel locks or slides (SlipVelocity < 0, BrakeLocked).
 //  2. Output runs on its own thread, first match wins:
-//     - DualSense (DualSense.ixx: motors + adaptive triggers)
+//     - DualSense / DualShock 4 (DualSense.ixx: motors, on the DualSense also the adaptive triggers)
 //     - Windows.Gaming.Input (Xbox One / Series: two motors + two impulse triggers)
 //     - XInput (two motors)
 //     Nothing vibrates outside a running race (pause, menus, replay playback).
@@ -141,7 +141,7 @@ namespace RB
     template <class T> T Get(uintptr_t a) { return *reinterpret_cast<const T*>(a); }
     uintptr_t PlayerCar()
     {
-        const uintptr_t player = Get<uintptr_t>(0x8900B4);
+        const uintptr_t player = Game::pPlayers[0];
         return player ? Get<uintptr_t>(player + 4) : 0;
     }
     float Clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
@@ -159,7 +159,7 @@ namespace RB
     void __fastcall ImpulseHook(uintptr_t col, void*, void* pos, void* imp, float strength)
     {
         shImpulse.unsafe_thiscall(col, pos, imp, strength);   // updates the collision first
-        if (!bEnabled || Get<int>(0x8654A4) != 6 || !col) return;
+        if (!bEnabled || *Game::pGameFlowState != 6 || !col) return;
         const uintptr_t car = PlayerCar();
         const uintptr_t mine = car ? Get<uintptr_t>(car + 0x3C) : 0;
         const uintptr_t contact = Get<uintptr_t>(col + 0x64);
@@ -173,7 +173,7 @@ namespace RB
         s->total = total;
         const float hit = Ramp(total, kCrashMin, kCrashFull - kCrashMin);
         if (hit > 0.0f) crash = std::max(crash, hit);
-        else scrapeUntil = GetTickCount() + 120;
+        else scrapeUntil = (GetTickCount() + 120) | 1;   // never 0 (= none)
     }
 
     // ---------------------------------------------------------------- per frame
@@ -200,7 +200,7 @@ namespace RB
         const float dt = lastTick.QuadPart ? std::min(0.1f, float(now.QuadPart - lastTick.QuadPart) / float(freq.QuadPart)) : 0.0f;
         lastTick = now;
         auto quiet = []() { crash = landing = 0.0f; airSince = 0; Set(0.0f, 0.0f, 0.0f, 0.0f); };
-        if (Get<int>(0x8654A4) != 6) { quiet(); return; }
+        if (*Game::pGameFlowState != 6) { quiet(); return; }
         const uint8_t* rm = Get<uint8_t*>(0x8650B8);                 // ReplayManager: +0 = playing back
         if (rm && *reinterpret_cast<const int*>(rm) != 0) { quiet(); return; }
         const uintptr_t car = PlayerCar();
@@ -255,7 +255,9 @@ namespace RB
         const uint32_t nosAt = Get<uint32_t>(car + 0x460);            // NosActivation: the burn's start, 0 / 0x7FFFFFFF = off
         const bool nos = nosAt != 0 && nosAt != 0x7FFFFFFF;
         const float n = nos ? kNitro : 0.0f;
-        const float scrape = ms < scrapeUntil ? kScrape : 0.0f;
+        // wrap-safe; 0 = none (cleared once over, so an old stamp cannot come back after 24.8 days)
+        if (scrapeUntil && int32_t(scrapeUntil - ms) <= 0) scrapeUntil = 0;
+        const float scrape = scrapeUntil ? kScrape : 0.0f;
         const float c = crash * kCrash, l = landing * kLanding;
         const float left = std::max({ c, l, scrape * 0.6f, n * 0.35f });
         const float right = std::max({ c * 0.8f, l * 0.6f, scrape, n });
@@ -268,7 +270,16 @@ namespace RB
         Set(Clamp01(left * fStrength), Clamp01(right * fStrength), Clamp01(lt * fStrength * fTriggers), Clamp01(rt * fStrength * fTriggers), true);
     }
 
-    bool Bytes(uintptr_t at, std::initializer_list<uint8_t> b) { return std::equal(b.begin(), b.end(), reinterpret_cast<const uint8_t*>(at)); }
+    // DLL detach: the motors off. At process exit xinput (loaded later than this .asi) has already had its own detach,
+    // so a fault inside the call is caught (the game is closing anyway). The mapping check only helps after a FreeLibrary.
+    void StopXInputAtExit()
+    {
+        const XInputSetState_t x = xset.load();
+        HMODULE m = nullptr;
+        if (!x || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(x), &m)) return;
+        PadVibration v = {};
+        __try { x(0, &v); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 
     // The output thread starts on first use, so with rumble off from the start no pad is touched.
     bool bInstalled = false;
@@ -313,7 +324,8 @@ public:
             }
             // Check the game functions that are called and hooked (v1.2).
             const bool ok = Bytes(0x5A9620, { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x34, 0x53, 0x56, 0x8B, 0xF1, 0x57 }) &&
-                            Bytes(0x592870, { 0x8B, 0x09, 0xD9, 0x81, 0xC0, 0x01, 0x00, 0x00, 0xD8, 0x1D, 0x54, 0x45, 0x78, 0x00 });
+                            Bytes(0x592870, { 0x8B, 0x09, 0xD9, 0x81, 0xC0, 0x01, 0x00, 0x00, 0xD8, 0x1D, 0x54, 0x45, 0x78, 0x00 }) &&
+                            Game::pGameFlowState && Game::pPlayers;   // read every frame
             if (!ok) { DiagNote("Rumble: OFF - the game functions it reads are not v1.2 (another plugin?)"); bEnabled = false; return; }
             QueryPerformanceFrequency(&freq);
             InitializeCriticalSection(&lock);
@@ -321,7 +333,7 @@ public:
             bInstalled = true;
             if (bEnabled) Start();
             WFP::onGameProcessEvent() += []() { RB::Frame(); };
-            WFP::onShutdownEvent() += []() { RB::run = false; if (auto x = RB::xset.load()) { RB::PadVibration v = {}; x(0, &v); } };
+            WFP::onShutdownEvent() += []() { RB::run = false; RB::StopXInputAtExit(); };
             DiagNote("Rumble: %s (Windows.Gaming.Input: motors + impulse triggers, XInput fallback; strength %d %%, triggers %d %%; crash hook %s)",
                      bEnabled ? "on" : "off (INI)", int(fStrength * 100), int(fTriggers * 100), shImpulse ? "on" : "FAILED");
         };

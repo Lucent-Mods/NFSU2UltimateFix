@@ -29,8 +29,6 @@ namespace FERate
 {
     float kTick = 1.0f / 60.0f;
     float pulseStep = 0.03f;
-    float* const pRealTimeElapsed = reinterpret_cast<float*>(0x865198);
-    bool Bytes(uintptr_t at, std::initializer_list<uint8_t> b) { return std::equal(b.begin(), b.end(), reinterpret_cast<const uint8_t*>(at)); }
 
     LARGE_INTEGER freq = {};
     int64_t windowStart = 0;
@@ -69,12 +67,13 @@ namespace FERate
             for (uintptr_t a : blendMuls) injector::WriteMemory(a + 2, &kTick, true);
         }
 
-        const bool pulse = Bytes(0x5388A7, { 0xD8, 0x05, 0x50, 0x81, 0x78, 0x00 }) && Bytes(0x5388BA, { 0xD8, 0x05, 0x50, 0x81, 0x78, 0x00 });
+        const bool pulse = Bytes(0x5388A7, { 0xD8, 0x05, 0x50, 0x81, 0x78, 0x00 }) && Bytes(0x5388BA, { 0xD8, 0x05, 0x50, 0x81, 0x78, 0x00 }) &&
+                           Game::pRealTimeElapsed;
         if (pulse)
         {
             injector::WriteMemory(0x5388A9, &pulseStep, true);
             injector::WriteMemory(0x5388BC, &pulseStep, true);
-            WFP::onGameProcessEvent() += []() { pulseStep = 0.03f * 60.0f * std::clamp(*pRealTimeElapsed, 0.0f, 0.1f); };
+            WFP::onGameProcessEvent() += []() { pulseStep = 0.03f * 60.0f * std::clamp(*Game::pRealTimeElapsed, 0.0f, 0.1f); };
         }
 
         static SafetyHookMid turn;
@@ -98,15 +97,14 @@ namespace FERate
 //  - Gate 1: the 750 ms gate of the sound object at 0x47B163 (stamp +0xA0, set at 0x47B058). Its next request hangs.
 //    By its track table 0x7ECD80 this is most likely the EA Trax player; the fix does not depend on that.
 //  - Gate 2: EAXFrontEnd's 100 ms gate (0x4793F2, stamp +0xE8, set at 0x4694C7). The front-end sound object is never released.
-// Both stamps come from the ticker 0x43BDF0 and can never lie in the future, so a "negative" age is moved to half the range.
+// Both stamps come from the ticker 0x43BDF0 and can never lie in the future, so a "negative" age is moved to half the range
+// (TickerUnwrap, ComVars).
 namespace SoundGates
 {
     template <int Stamp>
     void Check(SafetyHookContext& ctx)
     {
-        uint32_t& stamp = *reinterpret_cast<uint32_t*>(ctx.esi + Stamp);
-        const uint32_t now = reinterpret_cast<uint32_t(__cdecl*)()>(0x43BDF0)();
-        if (static_cast<int32_t>(now - stamp) < 0) stamp = now - 0x40000000;
+        TickerUnwrap(*reinterpret_cast<uint32_t*>(ctx.esi + Stamp));
     }
 
     void Install()
@@ -114,8 +112,8 @@ namespace SoundGates
         auto music = hook::pattern("8B 8E A0 00 00 00 51 E8 ? ? ? ? D8 1D");          // 0x47B15C
         auto fe = hook::pattern("8B 86 E8 00 00 00 50 E8 ? ? ? ? D8 1D");             // 0x4793EB
         static SafetyHookMid musicGate, feGate;
-        if (music.size() == 1) musicGate = safetyhook::create_mid(music.get_first(), Check<0xA0>);
-        if (fe.size() == 1) feGate = safetyhook::create_mid(fe.get_first(), Check<0xE8>);
+        if (music.size() == 1 && Game::GetTicker) musicGate = safetyhook::create_mid(music.get_first(), Check<0xA0>);
+        if (fe.size() == 1 && Game::GetTicker) feGate = safetyhook::create_mid(fe.get_first(), Check<0xE8>);
         DiagNote("Sound gates after 214.7 s: music player %s, front end %s", musicGate ? "on" : "NOT (other code)", feGate ? "on" : "NOT (other code)");
     }
 }
@@ -209,7 +207,7 @@ public:
         WFP::onInitEvent() += []()
         {
             CIniReader iniReader(WSF_INI);
-            const int nSkipIntro = iniReader.ReadInteger("GENERAL", "SkipIntro", 0);
+            const int nSkipIntro = iniReader.ReadInteger("GENERAL", "SkipIntro", 1);
             bool bNoOpticalDriveFix = iniReader.ReadInteger("GENERAL", "NoOpticalDriveFix", 1) != 0;
 
             if (nSkipIntro == 2) SkipIntro::InstallNoIntro();       // no intro at all
@@ -220,13 +218,23 @@ public:
 
             // FPS limit, per-frame time constants and cutscene frame rate are handled in Timebase.ixx ([HIGHFPS]).
 
-            if (bNoOpticalDriveFix)
+            // The check's je +58h (+14) and jmp +0Ch (+35) get the distances 78h and 0. Another plugin (an earlier .asi)
+            // may have done the same already; anything else at those jumps is left alone.
+            auto pattern = hook::pattern("56 8B 35 ? ? ? ? A1 ? ? ? ? 85 C0 ? ? E8");
+            PatternCheck chk("Misc NoOpticalDriveFix");
+            if (bNoOpticalDriveFix && chk.Need(pattern, "optical drive check") && chk.Report())
             {
-                auto pattern = hook::pattern("56 8B 35 ? ? ? ? A1 ? ? ? ? 85 C0 ? ? E8");
-                uint32_t* dword_5C0D3F = pattern.count(1).get(0).get<uint32_t>(15);
-                injector::WriteMemory<uint8_t>(dword_5C0D3F, 0x78, true);
-                uint32_t* dword_5C0D54 = pattern.count(1).get(0).get<uint32_t>(36);
-                injector::WriteMemory<uint8_t>(dword_5C0D54, 0x00, true);
+                uint8_t* je = pattern.get_first<uint8_t>(14);
+                uint8_t* jmp = pattern.get_first<uint8_t>(35);
+                if (je[0] == 0x74 && je[1] == 0x58 && jmp[0] == 0xEB && jmp[1] == 0x0C)
+                {
+                    injector::WriteMemory<uint8_t>(je + 1, 0x78, true);
+                    injector::WriteMemory<uint8_t>(jmp + 1, 0x00, true);
+                }
+                else if (je[0] == 0x74 && je[1] == 0x78 && jmp[0] == 0xEB && jmp[1] == 0x00)
+                    DiagNote("Misc NoOpticalDriveFix: already done by another plugin");
+                else
+                    DiagNote("Misc NoOpticalDriveFix: OFF - another plugin changed the check (%02X %02X / %02X %02X)", je[0], je[1], jmp[0], jmp[1]);
             }
         };
     }

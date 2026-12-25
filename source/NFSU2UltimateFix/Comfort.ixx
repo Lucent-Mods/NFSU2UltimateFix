@@ -46,8 +46,6 @@ export bool ComfortInRace();
 namespace CF
 {
     bool bSafeSave = true, bHideCursorInRace = true, bPauseRoadNoiseFix = true;
-    uint8_t** pSoundMgr = nullptr;        // 0x82B884 EAXSound
-    int* pGameFlowState = nullptr;        // 0x8654A4: 3 front end, 6 world
     int** pReplayManager = nullptr;       // 0x8650B8 ReplayManager (+0: playback)
     uintptr_t fnRenderCursor = 0;
     uintptr_t fnOpen = 0;                 // the game's CRT _open 0x7605C9 (its _write / _close use the same fd table)
@@ -56,9 +54,9 @@ namespace CF
     int* Rc() { return GameFlowManager::pRaceCoordinator ? *GameFlowManager::pRaceCoordinator : nullptr; }
     bool InRace()
     {
-        if (!pGameFlowState || *pGameFlowState != 6) return false;
+        if (!Game::pGameFlowState || *Game::pGameFlowState != 6 || !Game::pRaceMode) return false;
         // The dyno (RaceMode 0x89E7B0 == 8) runs as a race, but its tuning screens are menus that take the mouse.
-        if (*reinterpret_cast<const int*>(0x89E7B0) == 8) return false;
+        if (*Game::pRaceMode == 8) return false;
         if (pReplayManager && *pReplayManager && **pReplayManager) return false;   // replay playback: the replay menu
         const int* rc = Rc();
         return rc && (rc[0] == 2 || rc[0] == 4);   // flyby, driving (not pause / post-race)
@@ -146,8 +144,6 @@ public:
             bHideCursorInRace = iniReader.ReadInteger("HUD", "HideCursorInRace", 1) != 0;
             bPauseRoadNoiseFix = iniReader.ReadInteger("AUDIO", "PauseRoadNoiseFix", 1) != 0;
 
-            auto pState = hook::pattern("DB 44 24 1C D8 0D ? ? ? ? D8 1D ? ? ? ? DF E0 F6 C4 41 75 0D 83 3D ? ? ? ? 03");   // 0x50B4A8 (RenderCursor)
-            if (pState.size() == 1) pGameFlowState = *pState.get_first<int*>(0x19);                                         // 0x8654A4
             auto pReplay = hook::pattern("8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C");                            // 0x581382 (BeginFrame call)
             if (pReplay.size() == 1) pReplayManager = *pReplay.get_first<int**>(2);                                         // 0x8650B8
             std::string notes;
@@ -171,7 +167,7 @@ public:
             if (bHideCursorInRace)
             {
                 auto p = hook::pattern("A1 ? ? ? ? 8B 0D ? ? ? ? 50 51 E8 ? ? ? ? 83 C4 08 E9");                              // 0x537906, call at +0xD
-                if (p.size() == 1 && pGameFlowState && GameFlowManager::pRaceCoordinator)
+                if (p.size() == 1 && Game::pGameFlowState && Game::pRaceMode && GameFlowManager::pRaceCoordinator)
                 {
                     fnRenderCursor = injector::GetBranchDestination(p.get_first<uint8_t>(0x0D)).as_int();                 // 0x50B460 (or a plugin hooked earlier)
                     injector::MakeCALL(p.get_first<uint8_t>(0x0D), RenderCursorHook, true);
@@ -197,13 +193,11 @@ public:
             if (bPauseRoadNoiseFix)
             {
                 auto p = hook::pattern("8A 91 E9 00 00 00 8B AE 04 01 00 00 C1 F8 0F");                                      // 0x47D1E4, hook at +0xC
-                auto ps = hook::pattern("6A 01 6A FF E8 ? ? ? ? 8B 0D ? ? ? ? 6A 00 E8");                                     // 0x5CCDCD
-                if (p.size() == 1 && ps.size() == 1)
+                if (p.size() == 1 && Game::pEAXSound)
                 {
-                    pSoundMgr = *ps.get_first<uint8_t**>(0x0B);                                                              // 0x82B884
                     static auto RoadNoise = safetyhook::create_mid(p.get_first<uint8_t>(0x0C), [](SafetyHookContext& regs)    // 0x47D1F0
                     {
-                        const uint8_t* snd = *CF::pSoundMgr;
+                        const uint8_t* snd = *Game::pEAXSound;
                         if (!snd) return;
                         // Same test as the left side (0x47CF8B..0x47CFB7): focus pause, or paused for more than 1 s.
                         if (snd[0x14] || (snd[0x13] && *reinterpret_cast<const float*>(snd + 0x18) + 1.0f < *reinterpret_cast<const float*>(snd + 0x1C)))

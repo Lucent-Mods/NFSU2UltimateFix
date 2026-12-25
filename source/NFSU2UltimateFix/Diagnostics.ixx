@@ -6,8 +6,7 @@ module;
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
+#include <algorithm>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
 #include "DefaultIni.h"
@@ -19,6 +18,58 @@ import ComVars;
 export void DiagNote(const char* fmt, ...);
 export void IniSetString(const char* section, const char* key, const std::string& num);   // used by the menus: writes one INI value
 export void IniSetInt(const char* section, const char* key, int value);
+export struct IniValue { std::string section, key, value; };
+export void IniSetValues(const std::vector<IniValue>& values);   // several values, one read and one write of the file
+
+// Pattern check for one feature (a block of patches that belong together). On another EXE the feature stays off
+// and logs one line instead of crashing on a missing match.
+//  - Need: the pattern must match exactly `count` times. The whole image is scanned again, so a pattern that
+//    count(), get_first() or find_pattern already looked at is counted in full.
+//  - Bytes: the original bytes at an address the feature writes outside its pattern (or at a fixed address).
+//  - Report: true when everything matched; otherwise logs "<feature>: OFF - not found: a, b (not the game's v1.2 code)".
+export class PatternCheck
+{
+public:
+    explicit PatternCheck(const char* feature) : name(feature) {}
+
+    bool Need(hook::pattern& p, const char* what, size_t count = 1) { p.clear(); return Counted(p, what, count); }
+    // As Need, for a pattern already counted in full (size(), empty() or FindCounted): no second scan.
+    bool Counted(hook::pattern& p, const char* what, size_t count = 1)
+    {
+        const size_t n = p.size();
+        if (n != count) missing.push_back(n ? std::format("{} ({} matches)", what, n) : std::string(what));
+        return n == count;
+    }
+    bool Bytes(const void* at, std::initializer_list<uint8_t> orig, const char* what)
+    {
+        const bool same = at && std::equal(orig.begin(), orig.end(), static_cast<const uint8_t*>(at));
+        if (!same) missing.emplace_back(what);
+        return same;
+    }
+    void Miss(const char* what) { missing.emplace_back(what); }
+    bool Ok() const { return missing.empty(); }
+    // every missing item with `before` in front of it ("\n- " gives a list)
+    std::string List(const char* before) const { std::string s; for (const auto& m : missing) s += before + m; return s; }
+    bool Report() const
+    {
+        if (Ok()) return true;
+        DiagNote("%s: OFF - not found: %s (not the game's v1.2 code)", name, List(", ").c_str() + 2);
+        return false;
+    }
+
+private:
+    const char* name;
+    std::vector<std::string> missing;
+};
+
+// find_pattern, but the chosen alternative is counted in full, so PatternCheck::Counted needs no second scan.
+// The choice is the same: the first alternative that matches at all.
+export template <typename... Args> hook::pattern FindCounted(Args... alternatives)
+{
+    hook::pattern p;
+    ((p = hook::pattern(alternatives), !p.empty()) || ...);
+    return p;
+}
 
 // Diagnostics. See [DIAGNOSTICS] in the INI.
 //  1. UpdateIni
@@ -44,7 +95,8 @@ namespace DG
     std::wstring dir;            // folder of the INI (= of this .asi), with a trailing backslash
     bool bStartupLog = true, bCrashLog = true, bCrashDump = false, bConflict = true, bUpdateIni = true;
     bool logWritten = false;     // notes after the startup log are appended to it
-    LPTOP_LEVEL_EXCEPTION_FILTER prevFilter = nullptr;
+    LPTOP_LEVEL_EXCEPTION_FILTER prevFilters[4] = {};   // filters CrashFilter replaced, oldest first
+    int prevCount = 0;
     std::string iniUpdate;       // what UpdateIni did (for the log)
     std::string iniTakenOver;    // what TakeOverOldIni did (for the log)
 
@@ -77,7 +129,10 @@ namespace DG
             if (!ln.empty() && ln.back() == '\r') ln.pop_back();
             const std::string t = Trim(ln);
             Line l{ ln, sec, "" };
-            if (t.size() > 1 && t.front() == '[' && t.back() == ']') { sec = Lower(t.substr(1, t.size() - 2)); l.section = sec; l.key = "["; }
+            const size_t close = t.find(']');                // "[SECTION]", also with a comment after it
+            if (t.size() > 1 && t.front() == '[' && close != std::string::npos &&
+                (close + 1 == t.size() || t.find_first_not_of(" \t", close + 1) == t.find_first_of(";#", close + 1)))
+            { sec = Lower(Trim(t.substr(1, close - 1))); l.section = sec; l.key = "["; }
             else if (!t.empty() && t[0] != ';' && t[0] != '#' && t.find('=') != std::string::npos) l.key = Lower(Trim(t.substr(0, t.find('='))));
             out.push_back(l);
             if (e == text.size()) break;
@@ -442,54 +497,136 @@ namespace DG
 
     bool ReadWord(const uintptr_t* p, uintptr_t& v) { __try { v = *p; return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
 
+    // The crash log's module list and names, in fixed buffers: the crash may have broken the heap.
+    // Same text as Modules / Where / Narrow give.
+    std::wstring crashPath;                    // built at start, like dumpPath
+    HMODULE crashMods[1024];
+    MODULEINFO crashInfo[1024];
+    DWORD crashModCount = 0;
+    void CrashModules()
+    {
+        DWORD need = 0;
+        crashModCount = 0;
+        if (!EnumProcessModules(GetCurrentProcess(), crashMods, sizeof(crashMods), &need)) return;
+        crashModCount = std::min<DWORD>(need / sizeof(HMODULE), 1024);
+        for (DWORD i = 0; i < crashModCount; ++i)
+            if (!GetModuleInformation(GetCurrentProcess(), crashMods[i], &crashInfo[i], sizeof(MODULEINFO))) crashInfo[i] = {};
+    }
+    // full path, or only the file name; characters above 127 become '?'
+    void CrashModName(DWORD i, char* out, size_t n, bool full)
+    {
+        wchar_t p[MAX_PATH] = {};
+        GetModuleFileNameW(crashMods[i], p, MAX_PATH);
+        const wchar_t* s = p;
+        if (!full) for (const wchar_t* c = p; *c; ++c) if (*c == L'\\' || *c == L'/') s = c + 1;
+        size_t k = 0;
+        for (; s[k] && k + 1 < n; ++k) out[k] = s[k] < 128 ? static_cast<char>(s[k]) : '?';
+        out[k] = 0;
+    }
+    const char* CrashWhere(uintptr_t a, char (&b)[160])
+    {
+        for (DWORD i = 0; i < crashModCount; ++i)
+        {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(crashInfo[i].lpBaseOfDll);
+            if (a >= base && a < base + crashInfo[i].SizeOfImage)
+            {
+                char name[MAX_PATH];
+                CrashModName(i, name, sizeof(name), false);
+                snprintf(b, sizeof(b), "%s+0x%X", name, static_cast<unsigned>(a - base));
+                return b;
+            }
+        }
+        snprintf(b, sizeof(b), "0x%08X", static_cast<unsigned>(a));
+        return b;
+    }
+    bool CrashInModule(uintptr_t a)
+    {
+        for (DWORD i = 0; i < crashModCount; ++i)
+        {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(crashInfo[i].lpBaseOfDll);
+            if (a >= base && a < base + crashInfo[i].SizeOfImage) return true;
+        }
+        return false;
+    }
+
+    // Hands the crash on to the replaced filters, newest first.
+    LONG PassOn(EXCEPTION_POINTERS* ep)
+    {
+        for (int i = prevCount - 1; i >= 0; --i)
+            if (const LONG r = prevFilters[i](ep); r != EXCEPTION_CONTINUE_SEARCH) return r;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // A plugin that set its filter in between keeps CrashFilter as its own "previous" filter and calls it back.
+    // That call returns at once (inside), so the chain cannot loop, and the filter before that plugin is still called.
     LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
     {
+        static thread_local bool inside = false;
+        if (inside) return EXCEPTION_CONTINUE_SEARCH;
+        inside = true;
         static volatile LONG once = 0;
-        if (InterlockedExchange(&once, 1) != 0 || !ep || !ep->ExceptionRecord || !ep->ContextRecord)
-            return prevFilter ? prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
-        if (bCrashLog)
+        const bool first = InterlockedExchange(&once, 1) == 0 && ep && ep->ExceptionRecord && ep->ContextRecord;
+        if (first && bCrashLog && !crashPath.empty())
         {
-            const auto mods = Modules();
+            CrashModules();
+            char wb[160];
             const EXCEPTION_RECORD& r = *ep->ExceptionRecord;
             const CONTEXT& c = *ep->ContextRecord;
-            FILE* f = Open(Path(L"NFSU2UltimateFix.crash.log"), L"w");
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, crashPath.c_str(), L"w") != 0) f = nullptr;
             if (f)
             {
                 SYSTEMTIME st; GetLocalTime(&st);
                 fprintf(f, "NFSU2UltimateFix crash log, %04d-%02d-%02d %02d:%02d:%02d\n\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
                 fprintf(f, "Exception 0x%08X (%s) at %s (thread %u)\n", static_cast<unsigned>(r.ExceptionCode), CodeName(r.ExceptionCode),
-                        Where(reinterpret_cast<uintptr_t>(r.ExceptionAddress), mods).c_str(), static_cast<unsigned>(GetCurrentThreadId()));
+                        CrashWhere(reinterpret_cast<uintptr_t>(r.ExceptionAddress), wb), static_cast<unsigned>(GetCurrentThreadId()));
                 if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
                     fprintf(f, "  %s address 0x%08X\n", r.ExceptionInformation[0] == 0 ? "reading" : r.ExceptionInformation[0] == 1 ? "writing" : "executing",
                             static_cast<unsigned>(r.ExceptionInformation[1]));
                 fprintf(f, "\nRegisters\n  EAX %08X  EBX %08X  ECX %08X  EDX %08X\n  ESI %08X  EDI %08X  EBP %08X  ESP %08X\n  EIP %08X  EFLAGS %08X\n",
                         c.Eax, c.Ebx, c.Ecx, c.Edx, c.Esi, c.Edi, c.Ebp, c.Esp, c.Eip, c.EFlags);
                 // Call stack: return addresses on the stack that point into a module. A plain scan, so it may list a few stale ones.
-                fprintf(f, "\nCall stack (return addresses found on the stack, newest first)\n  %s\n", Where(c.Eip, mods).c_str());
+                fprintf(f, "\nCall stack (return addresses found on the stack, newest first)\n  %s\n", CrashWhere(c.Eip, wb));
                 const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(c.Esp);
                 int listed = 0;
                 for (int i = 0; i < 2048 && listed < 40; ++i)
                 {
                     uintptr_t v = 0;
                     if (!ReadWord(sp + i, v)) break;
-                    if (v > 0x10000 && InModule(v, mods)) { fprintf(f, "  %s\n", Where(v, mods).c_str()); ++listed; }
+                    if (v > 0x10000 && CrashInModule(v)) { fprintf(f, "  %s\n", CrashWhere(v, wb)); ++listed; }
                 }
                 fprintf(f, "\nModules\n");
-                for (const Mod& m : mods) fprintf(f, "  %08X %08X  %s\n", static_cast<unsigned>(m.base), static_cast<unsigned>(m.size), Narrow(m.path).c_str());
-                std::lock_guard<std::mutex> lk(mtx);
+                for (DWORD i = 0; i < crashModCount; ++i)
+                {
+                    char path[MAX_PATH];
+                    CrashModName(i, path, sizeof(path), true);
+                    fprintf(f, "  %08X %08X  %s\n", static_cast<unsigned>(reinterpret_cast<uintptr_t>(crashInfo[i].lpBaseOfDll)),
+                            static_cast<unsigned>(crashInfo[i].SizeOfImage), path);
+                }
                 fprintf(f, "\nNFSU2UltimateFix notes\n");
-                for (const auto& n : notes) fprintf(f, "  %s\n", n.c_str());
+                // try_lock: a crash inside DiagNote on this thread holds the lock already, and waiting would hang the crash
+                if (mtx.try_lock())
+                {
+                    for (const auto& n : notes) fprintf(f, "  %s\n", n.c_str());
+                    mtx.unlock();
+                }
+                else fprintf(f, "  (not readable: the crash happened while a note was being written)\n");
                 fclose(f);
             }
         }
-        if (bCrashDump) WriteDump(ep);   // also with CrashLog = 0
-        return prevFilter ? prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
+        if (first && bCrashDump) WriteDump(ep);   // also with CrashLog = 0
+        const LONG r = PassOn(ep);
+        inside = false;
+        return r;
     }
 
+    // Set at load, at init and on the first frame: the game or another plugin may have put its own filter in between.
     void InstallFilter()
     {
-        LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(CrashFilter);
-        if (old != CrashFilter) prevFilter = old;
+        const LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(CrashFilter);
+        if (!old || old == CrashFilter) return;
+        for (int i = 0; i < prevCount; ++i) if (prevFilters[i] == old) return;
+        if (prevCount < static_cast<int>(std::size(prevFilters))) prevFilters[prevCount++] = old;
     }
 
     // ---------------------------------------------------------------- 5. hang watch ([DIAGNOSTICS] HangWatch)
@@ -545,7 +682,7 @@ namespace DG
                         st.wHour, st.wMinute, st.wSecond, static_cast<long>(now));
                 uintptr_t rm = 0, gameFlow = 0;
                 ReadWord(reinterpret_cast<const uintptr_t*>(0x8650B8), rm);
-                ReadWord(reinterpret_cast<const uintptr_t*>(0x8654A4), gameFlow);
+                if (Game::pGameFlowState) ReadWord(reinterpret_cast<const uintptr_t*>(Game::pGameFlowState), gameFlow);
                 fprintf(f, "GameFlow %u, ReplayManager %08X", static_cast<unsigned>(gameFlow), static_cast<unsigned>(rm));
                 if (rm)
                 {
@@ -658,22 +795,14 @@ public:
     Diagnostics()
     {
         using namespace DG;
-        // At DLL load: find the INI path (as CIniReader builds it) and update the file before any module reads it.
-        CIniReader probe(WSF_INI);
-        const std::filesystem::path ini = probe.GetIniPath();
-        dir = ini.parent_path().wstring() + L"\\";
-        TakeOverOldIni(ini);
-        {
-            CIniReader iniReader(WSF_INI);
-            bUpdateIni = iniReader.ReadInteger("DIAGNOSTICS", "UpdateIni", 0) != 0;
-        }
-        if (bUpdateIni) UpdateIni(ini.wstring());
+        // At DLL load (under the loader lock): only the paths and the crash filter, which needs the two crash settings.
+        // Taking over / updating the INI is file work and runs at the start of Init (DiagnosticsIniSetup), before any
+        // module reads the INI.
         CIniReader iniReader(WSF_INI);
-        bStartupLog = iniReader.ReadInteger("DIAGNOSTICS", "StartupLog", 0) != 0;
+        dir = iniReader.GetIniPath().parent_path().wstring() + L"\\";
+        crashPath = Path(L"NFSU2UltimateFix.crash.log");
         bCrashLog = iniReader.ReadInteger("DIAGNOSTICS", "CrashLog", 0) != 0;
         bCrashDump = iniReader.ReadInteger("DIAGNOSTICS", "CrashDump", 0) != 0;
-        bConflict = iniReader.ReadInteger("DIAGNOSTICS", "ConflictWarning", 1) != 0;
-        bHangWatch = iniReader.ReadInteger("DIAGNOSTICS", "HangWatch", 1) != 0;
         if (bCrashLog || bCrashDump) InstallFilter();
 
         WFP::onInitEvent() += []() { if (DG::bCrashLog || DG::bCrashDump) DG::InstallFilter(); if (DG::bCrashDump) DG::PrepareDump(); };
@@ -687,7 +816,7 @@ public:
             if (DG::bHangWatch)
             {
                 DG::mainTid = GetCurrentThreadId();
-                DG::gameWnd = *reinterpret_cast<HWND*>(0x870990);
+                DG::gameWnd = hWnd;
                 if (HANDLE t = CreateThread(nullptr, 0, DG::HangWatchThread, nullptr, 0, nullptr)) CloseHandle(t);
             }
             if (DG::bCrashLog || DG::bCrashDump) DG::InstallFilter();   // the game / another plugin may have replaced it
@@ -696,43 +825,102 @@ public:
     }
 } Diagnostics;
 
-// ---------------------------------------------------------------- INI writer: replaces one value, keeps the rest of the line
-export void IniSetString(const char* section, const char* key, const std::string& num)
+// Start of Init (wsf_main.cpp), before ResolveGameData and the init event: the INI is taken over / brought up to date,
+// then the diagnostics settings are read from it. Every other INI reader runs in the init event or later.
+export void DiagnosticsIniSetup()
 {
-    CIniReader probe(WSF_INI);
-    const std::filesystem::path path = probe.GetIniPath();
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return;
-    std::stringstream ss; ss << in.rdbuf(); in.close();
-    std::string text = ss.str();
-    const std::string head = std::string("[") + section + "]";
-    size_t pos = text.find(head);
-    if (pos == std::string::npos) return;
-    const size_t end = text.find("\n[", pos + head.size());
-    for (size_t line = text.find('\n', pos); line != std::string::npos && line < end; line = text.find('\n', line + 1))
+    using namespace DG;
+    const std::filesystem::path ini = CIniReader(WSF_INI).GetIniPath();
+    TakeOverOldIni(ini);
+    bUpdateIni = CIniReader(WSF_INI).ReadInteger("DIAGNOSTICS", "UpdateIni", 0) != 0;
+    if (bUpdateIni) UpdateIni(ini.wstring());
+    CIniReader iniReader(WSF_INI);
+    bStartupLog = iniReader.ReadInteger("DIAGNOSTICS", "StartupLog", 0) != 0;
+    bCrashLog = iniReader.ReadInteger("DIAGNOSTICS", "CrashLog", 0) != 0;
+    bCrashDump = iniReader.ReadInteger("DIAGNOSTICS", "CrashDump", 0) != 0;
+    bConflict = iniReader.ReadInteger("DIAGNOSTICS", "ConflictWarning", 1) != 0;
+    bHangWatch = iniReader.ReadInteger("DIAGNOSTICS", "HangWatch", 1) != 0;
+}
+
+// ---------------------------------------------------------------- INI writer: sets one value, keeps the rest of the line
+//  - Section and key are matched without regard to case, like the reader does.
+//  - A key missing in the file (an older INI with UpdateIni = 0) is added with the default line's comment,
+//    after the last key of its section. A missing section is appended.
+//  - Written to a temporary file that then replaces the INI, so a crash while writing cannot leave half a file.
+//  - Several values: applied one after the other to the same lines, as single calls would, but read and written once.
+namespace DG
+{
+    void SetLine(std::vector<Line>& u, const char* section, const char* key, const std::string& num)
     {
-        size_t k = line + 1;
-        while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) ++k;
-        if (text.compare(k, strlen(key), key) != 0) continue;
-        size_t eq = k + strlen(key);
-        while (eq < text.size() && (text[eq] == ' ' || text[eq] == '\t')) ++eq;
-        if (eq >= text.size() || text[eq] != '=') continue;
-        size_t v = eq + 1;
-        while (v < text.size() && text[v] == ' ') ++v;
-        size_t ve = v;
-        while (ve < text.size() && text[ve] != ' ' && text[ve] != '\t' && text[ve] != ';' && text[ve] != '\r' && text[ve] != '\n') ++ve;
-        // Keep the comment's column: pad if the value got shorter, drop spaces if it got longer.
-        size_t pad = ve;
-        while (pad < text.size() && text[pad] == ' ') ++pad;
-        const size_t spaces = pad - ve;
-        const size_t oldLen = ve - v;
-        std::string repl = num;
-        if (text[pad] == ';') repl += std::string(std::max<ptrdiff_t>(1, ptrdiff_t(spaces + oldLen) - ptrdiff_t(num.size())), ' ');
-        text.replace(v, pad - v, repl);
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out << text;
-        return;
+        const std::string sec = Lower(section), k = Lower(key);
+
+        // The value goes after "key =" up to the comment, which keeps its column while there is room.
+        auto setValue = [&](std::string& line)
+        {
+            const size_t eq = line.find('='), sc = line.find(';', eq);
+            const size_t v = line.find_first_not_of(" \t", eq + 1);
+            std::string head = (v == std::string::npos || v >= sc) ? line.substr(0, eq + 1) + " " + num : line.substr(0, v) + num;
+            if (sc != std::string::npos) head += std::string(head.size() + 1 < sc ? sc - head.size() : 1, ' ') + line.substr(sc);
+            line = head;
+        };
+
+        int at = -1, found = -1;
+        for (int i = 0; i < static_cast<int>(u.size()); ++i)
+        {
+            if (u[i].section != sec || u[i].key.empty()) continue;
+            if (u[i].key == k) found = i;                  // the last copy, as the reader takes it
+            else if (found < 0) at = i;
+        }
+        if (found >= 0) setValue(u[found].text);
+        else
+        {
+            const std::vector<Line> d = Parse(kDefaultIni);
+            Line add{ std::string(key) + " =", sec, k };
+            std::string header = std::string("[") + section + "]";
+            for (const Line& dl : d)
+            {
+                if (dl.section != sec) continue;
+                if (dl.key == "[") header = Trim(dl.text);
+                else if (dl.key == k) add.text = dl.text;
+            }
+            setValue(add.text);
+            if (at < 0)
+            {
+                while (!u.empty() && Trim(u.back().text).empty()) u.pop_back();
+                u.push_back({ "", "", "" });
+                u.push_back({ header, sec, "[" });
+                at = static_cast<int>(u.size()) - 1;
+            }
+            u.insert(u.begin() + at + 1, add);
+        }
     }
 }
 
+export void IniSetValues(const std::vector<IniValue>& values)
+{
+    using namespace DG;
+    if (values.empty()) return;
+    CIniReader probe(WSF_INI);
+    const std::wstring path = probe.GetIniPath().wstring();
+    std::string text;
+    FILE* f = Open(path, L"rb");
+    if (!f) return;
+    { char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n); }
+    fclose(f);
+    const std::string nl = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    std::vector<Line> u = Parse(text);
+    for (const IniValue& v : values) SetLine(u, v.section.c_str(), v.key.c_str(), v.value);
+
+    std::string out;
+    for (size_t i = 0; i < u.size(); ++i) { out += u[i].text; if (i + 1 < u.size()) out += nl; }
+    if (!text.empty() && text.back() == '\n' && (out.empty() || out.back() != '\n')) out += nl;
+    const std::wstring tmp = path + L".tmp";
+    FILE* w = Open(tmp, L"wb");
+    if (!w) return;
+    const bool ok = fwrite(out.data(), 1, out.size(), w) == out.size();
+    if (fclose(w) == 0 && ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+    DeleteFileW(tmp.c_str());
+}
+
+export void IniSetString(const char* section, const char* key, const std::string& num) { IniSetValues({ { section, key, num } }); }
 export void IniSetInt(const char* section, const char* key, int value) { IniSetString(section, key, std::to_string(value)); }

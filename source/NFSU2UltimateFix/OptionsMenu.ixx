@@ -6,6 +6,7 @@ module;
 #include <sstream>
 #include <unordered_map>
 #include <d3d9.h>
+#include <wrl/client.h>
 #include "BrightnessPS.h"
 
 export module OptionsMenu;
@@ -85,6 +86,27 @@ namespace OM
     void VCall(void* w, int slot) { reinterpret_cast<void(__thiscall*)(void*)>((*reinterpret_cast<void***>(w))[slot])(w); }
     void Blink(void* w, uint32_t msg) { reinterpret_cast<void(__thiscall*)(void*, uint32_t)>((*reinterpret_cast<void***>(w))[16])(w, msg); }
 
+    // ---------------------------------------------------------------- INI writes
+    // A held slider changes its value many times a second, and every write reads and rewrites the whole INI.
+    // The values are collected and written in one go: when the Advanced / Controller page is left, one second
+    // after the last change (the game's own pages have no exit hook here), and at the latest when the game closes.
+    std::vector<IniValue> iniPending;
+    DWORD iniChanged = 0;
+    void SaveIni(const char* section, const char* key, const std::string& value)
+    {
+        iniChanged = GetTickCount();
+        for (IniValue& v : iniPending)
+            if (!_stricmp(v.section.c_str(), section) && !_stricmp(v.key.c_str(), key)) { v.value = value; return; }
+        iniPending.push_back({ section, key, value });
+    }
+    void SaveIni(const char* section, const char* key, int value) { SaveIni(section, key, std::to_string(value)); }
+    void FlushIni()
+    {
+        if (iniPending.empty()) return;
+        IniSetValues(iniPending);
+        iniPending.clear();
+    }
+
     int MaxAniso() { return pMaxAniso ? std::max(1, static_cast<int>(*pMaxAniso)) : 16; }
     int AnisoLevel() { int l = 2; while (l * 2 <= std::min(nAnisotropy, MaxAniso())) l *= 2; return std::min(l, MaxAniso()); }
     int Log2(int v) { int n = 0; while (v > 1) { v >>= 1; ++n; } return n; }
@@ -154,7 +176,7 @@ namespace OM
             Blink(w, msg);
             const float v = *reinterpret_cast<float*>(static_cast<uint8_t*>(w) + 0x84);   // FESliderWidget::GetValue
             nAnisotropy = 1 << std::clamp(static_cast<int>(v + 0.5f), 1, 4);
-            IniSetInt("GRAPHICS", "AnisotropyLevel", nAnisotropy);
+            SaveIni("GRAPHICS", "AnisotropyLevel", nAnisotropy);
             ApplyFilter();
         }
         VCall(w, 3);
@@ -213,7 +235,7 @@ namespace OM
             Blink(w, msg);
             const float v = *reinterpret_cast<float*>(static_cast<uint8_t*>(w) + 0x84);
             nBrightness = std::clamp(static_cast<int>(lrintf(v * 20.0f)) * 5, 50, 150);   // 5 % steps
-            IniSetInt("GRAPHICS", "Brightness", nBrightness);
+            SaveIni("GRAPHICS", "Brightness", nBrightness);
         }
         VCall(w, 3);
     }
@@ -242,40 +264,44 @@ namespace OM
         if (nBrightness == 100 && nGamma == 22) { ReleasePass(); return; }   // nothing to do, no memory used
         IDirect3DDevice9* d = Direct3DDevice;
         if (!d) return;
-        IDirect3DSurface9* bb = nullptr;
+        static bool pure = false;
+        if (pure) return;
+        if (IsPureDevice(d)) { pure = true; DiagNote("Brightness: OFF - the device's states cannot be read (pure device)"); return; }
+        // Locals only: a reference the device's Get* handed out goes back when the pass ends (the device holds its own).
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> bb;
         if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
         D3DSURFACE_DESC desc; bb->GetDesc(&desc);
         if (!passTex || desc.Width != passW || desc.Height != passH || desc.Format != passFmt)
         {
             ReleasePass();
             if (FAILED(d->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET, desc.Format, D3DPOOL_DEFAULT, &passTex, nullptr)) ||
-                FAILED(passTex->GetSurfaceLevel(0, &passSurf))) { ReleasePass(); bb->Release(); return; }
+                FAILED(passTex->GetSurfaceLevel(0, &passSurf))) { ReleasePass(); return; }
             passW = desc.Width; passH = desc.Height; passFmt = desc.Format;
         }
-        if (!passPS && FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(kBrightnessPS), &passPS))) { bb->Release(); return; }
-        if (FAILED(d->StretchRect(bb, nullptr, passSurf, nullptr, D3DTEXF_NONE))) { bb->Release(); return; }   // also resolves MSAA
+        if (!passPS && FAILED(d->CreatePixelShader(reinterpret_cast<const DWORD*>(kBrightnessPS), &passPS))) return;
+        if (FAILED(d->StretchRect(bb.Get(), nullptr, passSurf, nullptr, D3DTEXF_NONE))) return;   // also resolves MSAA
 
         // save the states that get changed
-        IDirect3DSurface9* oldRT = nullptr; d->GetRenderTarget(0, &oldRT);
-        D3DVIEWPORT9 oldVP; d->GetViewport(&oldVP);
-        IDirect3DPixelShader9* oldPS = nullptr; d->GetPixelShader(&oldPS);
-        IDirect3DVertexShader9* oldVS = nullptr; d->GetVertexShader(&oldVS);
-        IDirect3DVertexDeclaration9* oldDecl = nullptr; d->GetVertexDeclaration(&oldDecl);
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> oldRT; d->GetRenderTarget(0, &oldRT);
+        D3DVIEWPORT9 oldVP = {}; d->GetViewport(&oldVP);
+        Microsoft::WRL::ComPtr<IDirect3DPixelShader9> oldPS; d->GetPixelShader(&oldPS);
+        Microsoft::WRL::ComPtr<IDirect3DVertexShader9> oldVS; d->GetVertexShader(&oldVS);
+        Microsoft::WRL::ComPtr<IDirect3DVertexDeclaration9> oldDecl; d->GetVertexDeclaration(&oldDecl);
         DWORD oldFVF = 0; d->GetFVF(&oldFVF);
-        IDirect3DVertexBuffer9* oldVB = nullptr; UINT oldOff = 0, oldStride = 0; d->GetStreamSource(0, &oldVB, &oldOff, &oldStride);
-        IDirect3DBaseTexture9* oldTex = nullptr; d->GetTexture(0, &oldTex);
-        float oldC[4]; d->GetPixelShaderConstantF(0, oldC, 1);
+        Microsoft::WRL::ComPtr<IDirect3DVertexBuffer9> oldVB; UINT oldOff = 0, oldStride = 0; d->GetStreamSource(0, &oldVB, &oldOff, &oldStride);
+        Microsoft::WRL::ComPtr<IDirect3DBaseTexture9> oldTex; d->GetTexture(0, &oldTex);
+        float oldC[4] = {}; d->GetPixelShaderConstantF(0, oldC, 1);
         static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_CULLMODE,
             D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_COLORWRITEENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_FOGENABLE };
         static const DWORD kRSv[] = { FALSE, FALSE, FALSE, FALSE, D3DCULL_NONE, FALSE, FALSE, 0xF, FALSE, FALSE };
-        DWORD oldRS[std::size(kRS)];
+        DWORD oldRS[std::size(kRS)] = {};
         for (size_t i = 0; i < std::size(kRS); ++i) { d->GetRenderState(kRS[i], &oldRS[i]); d->SetRenderState(kRS[i], kRSv[i]); }
         static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
         static const DWORD kSSv[] = { D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE };
-        DWORD oldSS[std::size(kSS)];
+        DWORD oldSS[std::size(kSS)] = {};
         for (size_t i = 0; i < std::size(kSS); ++i) { d->GetSamplerState(0, kSS[i], &oldSS[i]); d->SetSamplerState(0, kSS[i], kSSv[i]); }
 
-        d->SetRenderTarget(0, bb);
+        d->SetRenderTarget(0, bb.Get());
         D3DVIEWPORT9 vp = { 0, 0, desc.Width, desc.Height, 0.0f, 1.0f }; d->SetViewport(&vp);
         d->SetVertexShader(nullptr);
         d->SetPixelShader(passPS);
@@ -292,14 +318,13 @@ namespace OM
         for (size_t i = 0; i < std::size(kSS); ++i) d->SetSamplerState(0, kSS[i], oldSS[i]);
         for (size_t i = 0; i < std::size(kRS); ++i) d->SetRenderState(kRS[i], oldRS[i]);
         d->SetPixelShaderConstantF(0, oldC, 1);
-        d->SetTexture(0, oldTex); if (oldTex) oldTex->Release();
-        d->SetStreamSource(0, oldVB, oldOff, oldStride); if (oldVB) oldVB->Release();   // DrawPrimitiveUP cleared stream 0
-        if (oldDecl) { d->SetVertexDeclaration(oldDecl); oldDecl->Release(); } else d->SetFVF(oldFVF);
-        d->SetVertexShader(oldVS); if (oldVS) oldVS->Release();
-        d->SetPixelShader(oldPS); if (oldPS) oldPS->Release();
-        if (oldRT) { d->SetRenderTarget(0, oldRT); oldRT->Release(); }
+        d->SetTexture(0, oldTex.Get());
+        d->SetStreamSource(0, oldVB.Get(), oldOff, oldStride);   // DrawPrimitiveUP cleared stream 0
+        if (oldDecl) d->SetVertexDeclaration(oldDecl.Get()); else d->SetFVF(oldFVF);
+        d->SetVertexShader(oldVS.Get());
+        d->SetPixelShader(oldPS.Get());
+        if (oldRT) d->SetRenderTarget(0, oldRT.Get());
         d->SetViewport(&oldVP);
-        bb->Release();
     }
 
     __declspec(naked) void RowsStub()   // at 0x4B6D6C, esi = the screen
@@ -391,7 +416,7 @@ namespace OM
             }
             else i = (i + (msg == PAD_RIGHT ? 1 : n - 1)) % n;
             TimebaseSetFPSLimit(kLimits[i]);
-            IniSetInt("DISPLAY", "FPSLimit", kLimits[i]);
+            SaveIni("DISPLAY", "FPSLimit", kLimits[i]);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -427,7 +452,7 @@ namespace OM
         if (SliderMoved(w, msg, v))
         {
             HudLayoutSet(static_cast<int>(lrintf(v / 5.0f)) * 5, HudLayoutSafeZone());
-            IniSetInt("HUD", "HUDScale", HudLayoutScale());
+            SaveIni("HUD", "HUDScale", HudLayoutScale());
         }
         VCall(w, 3);
     }
@@ -439,7 +464,7 @@ namespace OM
         if (SliderMoved(w, msg, v))
         {
             HudLayoutSet(HudLayoutScale(), static_cast<int>(lrintf(v)));
-            IniSetInt("HUD", "HUDSafeZone", HudLayoutSafeZone());
+            SaveIni("HUD", "HUDSafeZone", HudLayoutSafeZone());
         }
         VCall(w, 3);
     }
@@ -454,7 +479,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             CamShakeSetEnabled(!CamShakeEnabled());
-            IniSetInt("DYNAMICCAMERA", "CameraShake", CamShakeEnabled() ? 1 : 0);
+            SaveIni("DYNAMICCAMERA", "CameraShake", CamShakeEnabled() ? 1 : 0);
             Blink(w, msg);
             pendingPage = PAGE_ADVANCED; pendingRow = shakeRow;   // "Camera Shake Settings" comes and goes with it
         }
@@ -492,7 +517,7 @@ namespace OM
     {
         CamSet(r.row->key, r.cam, v);
         const std::string key = r.row->perCam ? std::string(CamName(r.cam)) + r.row->key : r.row->key;
-        IniSetInt("DYNAMICCAMERA", key.c_str(), static_cast<int>(lrintf(v)));
+        SaveIni("DYNAMICCAMERA", key.c_str(), static_cast<int>(lrintf(v)));
     }
     void __fastcall CamToggleDraw(void* w, void*)
     {
@@ -555,7 +580,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             DynFovSetEnabled(!DynFovEnabled());
-            IniSetInt("DYNAMICCAMERA", "DynamicFOV", DynFovEnabled() ? 1 : 0);
+            SaveIni("DYNAMICCAMERA", "DynamicFOV", DynFovEnabled() ? 1 : 0);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -571,7 +596,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             nGamma = std::clamp(nGamma + (msg == PAD_RIGHT ? 1 : -1), 16, 28);
-            IniSetString("GRAPHICS", "Gamma", std::to_string(nGamma / 10) + "." + std::to_string(nGamma % 10));
+            SaveIni("GRAPHICS", "Gamma", std::to_string(nGamma / 10) + "." + std::to_string(nGamma % 10));
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -586,7 +611,7 @@ namespace OM
         if ((msg == PAD_LEFT || msg == PAD_RIGHT) && TimebaseActive())
         {
             TimebaseSetSmoothPacing(!TimebaseSmoothPacing());
-            IniSetInt("DISPLAY", "FramePacing", TimebaseSmoothPacing() ? 1 : 0);
+            SaveIni("DISPLAY", "FramePacing", TimebaseSmoothPacing() ? 1 : 0);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -615,7 +640,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             nModePending = kModes[(ModeIndex(nModePending) + (msg == PAD_RIGHT ? 1 : 4)) % 5];
-            IniSetInt("DISPLAY", "WindowedMode", nModePending);
+            SaveIni("DISPLAY", "WindowedMode", nModePending);
             WindowModeLive(nModePending);
             Blink(w, msg);
         }
@@ -644,7 +669,7 @@ namespace OM
             int i = 0;
             for (int k = 0; k < n; ++k) if (choices[k] == nMonitorPending) i = k;
             nMonitorPending = choices[(i + (msg == PAD_RIGHT ? 1 : n - 1)) % n];
-            IniSetInt("DISPLAY", "Monitor", nMonitorPending);
+            SaveIni("DISPLAY", "Monitor", nMonitorPending);
             MonitorLive(nMonitorPending);
             Blink(w, msg);
         }
@@ -662,7 +687,7 @@ namespace OM
         if ((msg == PAD_LEFT || msg == PAD_RIGHT) && SMAAAvailable())
         {
             SMAASetEnabled(!SMAAEnabled());
-            IniSetInt("GRAPHICS", "SMAA", SMAAEnabled() ? 1 : 0);
+            SaveIni("GRAPHICS", "SMAA", SMAAEnabled() ? 1 : 0);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -688,7 +713,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             nButtonIcons = (nButtonIcons + (msg == PAD_RIGHT ? 1 : 4)) % 5;
-            IniSetInt("CONTROLLER", "ButtonIcons", nButtonIcons);
+            SaveIni("CONTROLLER", "ButtonIcons", nButtonIcons);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -706,7 +731,7 @@ namespace OM
         if (SliderMoved(w, msg, v))
         {
             fStickDeadzone[Stick] = static_cast<float>(lrintf(v));
-            IniSetInt("CONTROLLER", Stick ? "RightStickDeadzone" : "LeftStickDeadzone", static_cast<int>(fStickDeadzone[Stick]));
+            SaveIni("CONTROLLER", Stick ? "RightStickDeadzone" : "LeftStickDeadzone", static_cast<int>(fStickDeadzone[Stick]));
         }
         VCall(w, 3);
     }
@@ -722,7 +747,7 @@ namespace OM
         if ((msg == PAD_LEFT || msg == PAD_RIGHT) && RumbleAvailable())
         {
             RumbleSet(!RumbleEnabled(), RumbleStrength(), RumbleTriggers());
-            IniSetInt("CONTROLLER", "Rumble", RumbleEnabled() ? 1 : 0);
+            SaveIni("CONTROLLER", "Rumble", RumbleEnabled() ? 1 : 0);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -742,7 +767,7 @@ namespace OM
         {
             const int n = static_cast<int>(lrintf(v / 10.0f)) * 10;
             RumbleSet(RumbleEnabled(), Triggers ? RumbleStrength() : n, Triggers ? n : RumbleTriggers());
-            IniSetInt("CONTROLLER", Triggers ? "TriggerRumble" : "RumbleStrength", n);
+            SaveIni("CONTROLLER", Triggers ? "TriggerRumble" : "RumbleStrength", n);
         }
         VCall(w, 3);
     }
@@ -761,7 +786,7 @@ namespace OM
         if (SliderMoved(w, msg, v))
         {
             DualSenseSetResistanceLevel(static_cast<int>(lrintf(v)));
-            IniSetInt("CONTROLLER", "TriggerResistance", DualSenseResistanceLevel());
+            SaveIni("CONTROLLER", "TriggerResistance", DualSenseResistanceLevel());
         }
         VCall(w, 3);
     }
@@ -814,7 +839,7 @@ namespace OM
         if (msg == PAD_LEFT || msg == PAD_RIGHT)
         {
             DualSenseSetGyro(!DualSenseGyro());
-            IniSetInt("CONTROLLER", "GyroSteering", DualSenseGyro() ? 1 : 0);
+            SaveIni("CONTROLLER", "GyroSteering", DualSenseGyro() ? 1 : 0);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -832,7 +857,7 @@ namespace OM
         if ((msg == PAD_LEFT || msg == PAD_RIGHT) && WindowedModeRunning())
         {
             nScalePending = std::clamp(nScalePending + (msg == PAD_RIGHT ? 25 : -25), 100, 200);
-            IniSetInt("DISPLAY", "RenderScale", nScalePending);
+            SaveIni("DISPLAY", "RenderScale", nScalePending);
             Blink(w, msg);
         }
         VCall(w, 3);
@@ -948,12 +973,14 @@ namespace OM
         if (page == PAGE_CONTROLLER && msg == FORWARD_END && (why == PAD_BACK || why == Button_Pressed))
         {
             base();
+            FlushIni();
             SwitchPackages(*reinterpret_cast<const char**>(scr + 4), why == PAD_BACK ? optionsMainPkg : controlsPkg);
             return;
         }
         if (msg == FORWARD_END && why == PAD_BACK && returnPkg[0])
         {
             base();
+            FlushIni();
             focusAdvRow = true;
             SwitchPackages(*reinterpret_cast<const char**>(scr + 4), returnPkg);
             return;
@@ -1083,12 +1110,12 @@ public:
             auto pPrintf = hook::pattern("8B 44 24 04 85 C0 74 14 8B 54 24 08 8D 4C 24 0C 51 52 50 E8");       // 0x537BE0 FEngPrintf
             auto pUpload = hook::pattern("8B 46 1C 8B 88 9C 00 00 00 3B CB 74 4D A1");                        // 0x5D2079 eEffect::Init filter upload
             auto pEffectTab = hook::pattern("8B 0C B5 ? ? ? ? 56 E8 ? ? ? ? 46 83 FE 16 7E ED");               // 0x5D2480 effect table
-            std::string missing;
-            auto need = [&](hook::pattern& p, const char* what) { if (p.size() != 1) missing += std::string("\n- ") + what; };
-            need(pRows, "Texture Filtering row"); need(pDraw, "Texture Filtering text"); need(pPrintf, "FEngPrintf");
-            need(pUpload, "texture filter upload"); need(pEffectTab, "effect table");
-            if (!missing.empty())
+            PatternCheck filter("OptionsMenu");
+            filter.Need(pRows, "Texture Filtering row"); filter.Need(pDraw, "Texture Filtering text"); filter.Need(pPrintf, "FEngPrintf");
+            filter.Need(pUpload, "texture filter upload"); filter.Need(pEffectTab, "effect table");
+            if (!filter.Ok())
             {
+                const std::string missing = filter.List("\n- ");
                 DiagNote("OptionsMenu: OFF - this SPEED2.EXE is not v1.2 US, not found:%s", missing.c_str());
                 MessageBoxA(nullptr, ("This SPEED2.EXE is not the one the menu options were made for (v1.2 US). Not found:" + missing +
                     "\n\nThe Texture Filtering / Anisotropy options stay as in the game.").c_str(),
@@ -1132,7 +1159,12 @@ public:
 
             injector::MakeJMP(rows, RowsStub, true);
 
-            WFP::onGameProcessEvent() += []() { OM::ApplyFilter(); };
+            WFP::onGameProcessEvent() += []()
+            {
+                OM::ApplyFilter();
+                if (!OM::iniPending.empty() && GetTickCount() - OM::iniChanged >= 1000) OM::FlushIni();   // a second after the last change
+            };
+            WFP::onShutdownEvent() += []() { OM::FlushIni(); };   // last resort (DLL detach): a value changed right before closing
             DiagNote("OptionsMenu: Texture Filtering as Off / Trilinear / Anisotropic + Anisotropy slider, applied at once (AnisotropyLevel %d); Brightness %d %%, Gamma %d.%d", nAnisotropy, nBrightness, nGamma / 10, nGamma % 10);
 
             // ---- 2. the Advanced page ----
@@ -1142,12 +1174,11 @@ public:
             auto pCtor = hook::pattern("8B 44 24 14 56 8B F1 50 89 74 24 08 E8 ? ? ? ? 8B CE C7 44 24 10 00 00 00 00 C7 06 ? ? ? ? C7 86 34 01 00 00 08 00 00 00 E8 ? ? ? ? 8B 46 04 68 E9 E1 1F 38 68 4C B4 AD 42 50 E8 ? ? ? ? 83 C4 08 50 E8 ? ? ? ? 83 C4 08 6A 01 6A 16 6A 08 8D 4E 6C E8 ? ? ? ? 6A 00 8B CE E8");   // 0x4CF676
             auto pTail = hook::pattern("6A 01 57 8B CE 89 6C 24 20 E8 ? ? ? ? 68 ? ? ? ? E8 ? ? ? ? 50 68 ? ? ? ? E8 ? ? ? ? 50 E8");   // 0x4B6E1C
             auto pNotify = hook::pattern("E8 ? ? ? ? 81 FF 64 B3 1A 91 74 ? 81 FF D1 E1 FD E1 75 ? 81 BE 38 01 00 00 64 B3 1A 91 75 ? A1 ? ? ? ? 85 C0 74 ? 83 38 06");   // 0x49C55A
-            std::string miss2;
-            auto need2 = [&](hook::pattern& p, const char* what, bool many = false) { if (p.empty() || (!many && p.size() != 1)) miss2 += std::string("\n- ") + what; };
-            need2(pFeDisplay, "Display page (front end)"); need2(pPauseDisplay, "Display page (pause)"); need2(pFactory, "screen factory");
-            need2(pCtor, "Customize screen"); need2(pTail, "Customize rows end");
-            need2(pNotify, "Customize back");
-            if (miss2.empty())
+            PatternCheck adv("OptionsMenu Advanced page");
+            adv.Need(pFeDisplay, "Display page (front end)"); adv.Need(pPauseDisplay, "Display page (pause)"); adv.Need(pFactory, "screen factory");
+            adv.Need(pCtor, "Customize screen"); adv.Need(pTail, "Customize rows end");
+            adv.Need(pNotify, "Customize back");
+            if (adv.Ok())
             {
                 uint8_t* c = pCtor.get_first<uint8_t>();
                 fnMenuCtor = injector::GetBranchDestination(c + 0x0C).as_int();                                          // 0x552780
@@ -1190,10 +1221,11 @@ public:
                     const char* name = *reinterpret_cast<const char**>(rec - 4);
                     if (name && !_stricmp(name, customizePkg)) { pCreate = reinterpret_cast<uintptr_t*>(rec); break; }
                 }
-                if (!pCreate) miss2 += "\n- screen factory record";
+                if (!pCreate) adv.Miss("screen factory record");
             }
-            if (!miss2.empty())
+            if (!adv.Ok())
             {
+                const std::string miss2 = adv.List("\n- ");
                 DiagNote("OptionsMenu: Advanced page OFF - not found:%s", miss2.c_str());
                 MessageBoxA(nullptr, ("This SPEED2.EXE is not the one the menu options were made for (v1.2 US). Not found:" + miss2 +
                     "\n\nThe Advanced options page stays off (the INI settings still work).").c_str(),

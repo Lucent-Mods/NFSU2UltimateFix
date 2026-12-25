@@ -10,6 +10,7 @@ module;
 export module Frontend;
 
 import ComVars;
+import Diagnostics;
 import Resolution;
 
 // HUD layout, set from the INI and the Advanced options page.
@@ -87,54 +88,6 @@ namespace FEScale
     }
 }
 
-union HudPos
-{
-    uint32_t dwPos;
-    float fPos;
-    HudPos(uint32_t pos) : dwPos(pos) {}
-    HudPos(float pos) : fPos(pos) {}
-};
-
-class CDatEntry
-{
-public:
-    float fPosX;
-    float fPosY;
-    float fOffsetX;
-    float fOffsetY;
-
-    CDatEntry(float posx, float posy, float fOffsetX, float fOffsetY)
-        : fPosX(posx), fPosY(posy), fOffsetX(fOffsetX), fOffsetY(fOffsetY)
-    {
-    }
-};
-
-std::vector<CDatEntry> HudCoords;
-void LoadDatFile()
-{
-    CIniReader iniReader(WSF_INI);
-    auto DataFilePath = iniReader.GetIniPath();
-    DataFilePath.replace_extension(".dat");
-
-    std::ifstream hFile;
-    hFile.open(DataFilePath);
-    if (hFile.is_open())
-    {
-        std::string line;
-        while (std::getline(hFile, line))
-        {
-            if (line[0] && line[0] != '#')
-            {
-                float PosX, PosY;
-                float fOffsetX, fOffsetY;
-                sscanf_s(line.data(), "%*s %f %f %f %f", &PosX, &PosY, &fOffsetX, &fOffsetY);
-                HudCoords.push_back(CDatEntry(PosX, PosY, fOffsetX, fOffsetY));
-            }
-        }
-        hFile.close();
-    }
-}
-
 // ---------------------------------------------------------------- HUD layout
 // The race HUD is drawn on the game's 640x480 canvas, which WidescreenFix widens to the screen's aspect (square pixels, centred).
 //  1. Packages: HUD_SingleRace, HUD_Short_Track, HUD_Drag, HUD_Drift and Chyron_IG (EA Trax).
@@ -157,12 +110,13 @@ namespace HUDL
     struct Anchor { const uint8_t* data; int8_t ax, ay; uint32_t name; };
     std::vector<Anchor> anchors;          // the current HUD package's root objects, sorted by data pointer
     const uint8_t* curPkg = nullptr;
+    std::vector<const uint8_t*> listData;           // curPkg's FEObjData pointers in list order (to notice a reload)
     bool inHud = false;
     std::unordered_map<uint64_t, int16_t> known;   // (package hash << 32 | object hash) -> anchor, from the first sight
 
     constexpr uint32_t kHudPackages[] = { 0x0EB1F7E5 /* HUD_SingleRace */, 0xA435E5CC /* HUD_Short_Track */, 0x103A7046 /* HUD_Drag */,
                                           0x7FA78FA1 /* HUD_Drift */, 0x26691D4A /* Chyron_IG */ };
-    uint32_t HashUpper(const char* str) { uint32_t h = 0xFFFFFFFF; for (; *str; ++str) h = h * 33 + static_cast<uint8_t>(toupper(static_cast<uint8_t>(*str))); return h; }
+    uint32_t HashUpper(const char* str) { return StringHashUpper(str); }   // the game's FEHashUpper
     std::unordered_set<uint32_t> minimapNames;   // the minimap's entities (MinimapEntityNames 0x7F6828: <NAME>_N)
     void InitNames()
     {
@@ -213,9 +167,21 @@ namespace HUDL
         const uint32_t ph = *reinterpret_cast<const uint32_t*>(pkg + 0x10);
         if (std::find(std::begin(kHudPackages), std::end(kHudPackages), ph) == std::end(kHudPackages)) return;
         inHud = true;
-        if (pkg == curPkg && !anchors.empty()) return;      // FEObjData pointers are stable while the package is loaded
+        // FEObjData pointers are stable while the package is loaded. A package loaded again (next race) may land at the
+        // same address with new objects, so the object list is compared too.
+        if (pkg == curPkg && !anchors.empty())
+        {
+            size_t i = 0;
+            const uint8_t* obj = *reinterpret_cast<uint8_t* const*>(pkg + 0x4C);
+            for (; obj && i < listData.size(); obj = *reinterpret_cast<uint8_t* const*>(obj + 4), ++i)
+                if (*reinterpret_cast<uint8_t* const*>(obj + 0x2C) != listData[i]) break;
+            if (!obj && i == listData.size()) return;
+        }
         curPkg = pkg;
         anchors.clear();
+        listData.clear();
+        for (const uint8_t* obj = *reinterpret_cast<uint8_t* const*>(pkg + 0x4C); obj; obj = *reinterpret_cast<uint8_t* const*>(obj + 4))
+            listData.push_back(*reinterpret_cast<uint8_t* const*>(obj + 0x2C));
         for (const uint8_t* obj = *reinterpret_cast<uint8_t* const*>(pkg + 0x4C); obj; obj = *reinterpret_cast<uint8_t* const*>(obj + 4))
         {
             const uint8_t* data = *reinterpret_cast<uint8_t* const*>(obj + 0x2C);
@@ -294,14 +260,44 @@ public:
                 bHudConstraintIsRatio = constraint.find_first_of(":/") != std::string::npos;
             }
 
-            auto pattern = hook::pattern("E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? 84 C0 75 ? BE");
-            eSetCurrentRenderTarget = (decltype(eSetCurrentRenderTarget))injector::GetBranchDestination(pattern.get_first()).as_int();
+            auto pRenderTarget = hook::pattern("E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? 84 C0 75 ? BE");   // used by FEScale below
 
             //HUD
+            // Every site first. The right mirror edge (pattern - 12) lies before the pattern: its instruction is compared.
+            auto pHudScaleX = hook::pattern("D9 05 ? ? ? ? 89 7C 24 28 C7 44 24 2C 00 00 00 3F D8 C9 C7 44 24 30 00 00 00 3F");
+            hook::pattern pHudPos[] = {
+                hook::pattern("C7 84 24 A0 00 00 00 00 00 A0 43 C7 84 24 A4 00 00 00 00 00 70 43 C7 84 24 A8 00 00 00 00 00 00 00 0F B7 48 20"),
+                hook::pattern("C7 44 24 74 00 00 A0 43 C7 44 24 78 00 00 70 43 C7 44 24 7C 00 00 00 00 E8 ? ? ? ? 8D 4C 24 70"),
+                hook::pattern("C7 84 24 84 00 00 00 00 00 A0 43 C7 84 24 88 00 00 00 00 00 70 43 C7 84 24 8C 00 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 80 00 00 00"),
+                hook::pattern("C7 84 24 94 00 00 00 00 00 A0 43 C7 84 24 98 00 00 00 00 00 70 43 C7 84 24 9C 00 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 90 00 00 00"),
+                hook::pattern("C7 44 24 74 00 00 A0 43 C7 44 24 78 00 00 70 43 C7 44 24 7C 00 00 00 00 E8 ? ? ? ? 8D 54 24 70 52"),
+                hook::pattern("C7 05 ? ? ? ? 00 00 A0 43 C7 05 ? ? ? ? 00 00 00 00 C7 05 ? ? ? ? 00 00 00 00 C6 05 ? ? ? ? 82"),
+                hook::pattern("C7 84 24 A0 01 00 00 00 00 A0 43 C7 84 24 A4 01 00 00 00 00 70 43 C7 84 24 A8 01 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 30 01 00 00 51 8B F0"),
+            };
+            constexpr int kHudPosAt[] = { 7, 4, 7, 7, 4, 6, 7 };
+            auto pHudPos8 = hook::pattern("D8 25 ? ? ? ? 8B 4C 24 28 6A 00 8D 54 24 48 D9 5C 24 48 89 4C 24 50 D9 44 24 28 8B 0B");
+            auto pHudPosX2 = hook::pattern("D8 0D ? ? ? ? D9 5C 24 ? D9 44 24 ? D8 74 24");
+            auto pMirror = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 33 D2");
+            auto pBorders1 = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? E8 ? ? ? ? 83 C4 ? 5F");
+            auto pBorders2 = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? E8 ? ? ? ? BA");
+            auto pRadarMask = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 7D");
+            auto pDyno = hook::pattern("6A ? 68 ? ? ? ? 68 ? ? ? ? 8B C8 E8 ? ? ? ? EB ? 33 C0 8B CF");
+            auto pControlsShot = hook::pattern("DA 0D ? ? ? ? 55 56 8B F0 A1 ? ? ? ? 99"); //5C30AC
+            PatternCheck hud("Frontend HUD fix");
             if (bFixHUD)
             {
+                hud.Need(pHudScaleX, "HUD scale");
+                for (auto& p : pHudPos) hud.Need(p, "HUD position");
+                hud.Need(pHudPos8, "HUD position"); hud.Need(pHudPosX2, "HUD position x2");
+                if (hud.Need(pMirror, "rear-view mirror"))
+                    hud.Bytes(pMirror.get_first(-16), { 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0xDC, 0x43 }, "rear-view mirror right edge");   // mov [esp+30h], 440.0
+                hud.Need(pBorders1, "cutscene borders"); hud.Need(pBorders2, "cutscene borders"); hud.Need(pRadarMask, "radar mask");
+                hud.Need(pDyno, "dyno result"); hud.Need(pControlsShot, "controls screenshot");
+            }
+            if (bFixHUD && hud.Report())
+            {
                 static ProtectedGameRef<float> fHudScaleX;
-                fHudScaleX.SetAddress(*hook::pattern("D9 05 ? ? ? ? 89 7C 24 28 C7 44 24 2C 00 00 00 3F D8 C9 C7 44 24 30 00 00 00 3F").count(1).get(0).get<float*>(2));
+                fHudScaleX.SetAddress(*pHudScaleX.count(1).get(0).get<float*>(2));
 
                 static std::vector<ProtectedGameRef<float>> fHudPosXArray;
 
@@ -312,22 +308,17 @@ public:
                     fHudPosXArray.push_back(std::move(ref));
                 };
 
-                setHudPosRef(hook::pattern("C7 84 24 A0 00 00 00 00 00 A0 43 C7 84 24 A4 00 00 00 00 00 70 43 C7 84 24 A8 00 00 00 00 00 00 00 0F B7 48 20"), 7);
-                setHudPosRef(hook::pattern("C7 44 24 74 00 00 A0 43 C7 44 24 78 00 00 70 43 C7 44 24 7C 00 00 00 00 E8 ? ? ? ? 8D 4C 24 70"), 4);
-                setHudPosRef(hook::pattern("C7 84 24 84 00 00 00 00 00 A0 43 C7 84 24 88 00 00 00 00 00 70 43 C7 84 24 8C 00 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 80 00 00 00"), 7);
-                setHudPosRef(hook::pattern("C7 84 24 94 00 00 00 00 00 A0 43 C7 84 24 98 00 00 00 00 00 70 43 C7 84 24 9C 00 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 90 00 00 00"), 7);
-                setHudPosRef(hook::pattern("C7 44 24 74 00 00 A0 43 C7 44 24 78 00 00 70 43 C7 44 24 7C 00 00 00 00 E8 ? ? ? ? 8D 54 24 70 52"), 4);
-                setHudPosRef(hook::pattern("C7 05 ? ? ? ? 00 00 A0 43 C7 05 ? ? ? ? 00 00 00 00 C7 05 ? ? ? ? 00 00 00 00 C6 05 ? ? ? ? 82"), 6);
-                setHudPosRef(hook::pattern("C7 84 24 A0 01 00 00 00 00 A0 43 C7 84 24 A4 01 00 00 00 00 70 43 C7 84 24 A8 01 00 00 00 00 00 00 E8 ? ? ? ? 8D 8C 24 30 01 00 00 51 8B F0"), 7);
+                for (size_t i = 0; i < std::size(pHudPos); ++i)
+                    setHudPosRef(pHudPos[i], kHudPosAt[i]);
 
                 ProtectedGameRef<float> temp_ref;
-                temp_ref.SetAddress(*hook::pattern("D8 25 ? ? ? ? 8B 4C 24 28 6A 00 8D 54 24 48 D9 5C 24 48 89 4C 24 50 D9 44 24 28 8B 0B").count(1).get(0).get<float*>(2));
+                temp_ref.SetAddress(*pHudPos8.count(1).get(0).get<float*>(2));
                 fHudPosXArray.push_back(std::move(temp_ref));
 
                 static ProtectedGameRef<float> fHudPosX_x2;
-                fHudPosX_x2.SetAddress(*hook::pattern("D8 0D ? ? ? ? D9 5C 24 ? D9 44 24 ? D8 74 24").count(1).get(0).get<float*>(2));
+                fHudPosX_x2.SetAddress(*pHudPosX2.count(1).get(0).get<float*>(2));
 
-                auto pattern = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 33 D2");
+                auto pattern = pMirror;
 
                 static ProtectedGameRef<float> fRearviewMirrorLeftX1;
                 fRearviewMirrorLeftX1.SetAddress(pattern.get_first<float>(4));
@@ -341,7 +332,7 @@ public:
                 static ProtectedGameRef<float> fRearviewMirrorRightX2;
                 fRearviewMirrorRightX2.SetAddress(pattern.get_first<float>(4 + 32));
 
-                pattern = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? E8 ? ? ? ? 83 C4 ? 5F");
+                pattern = pBorders1;
 
                 static ProtectedGameRef<float> fCutsceneBordersWidth1;
                 fCutsceneBordersWidth1.SetAddress(pattern.get_first<float>(4));
@@ -349,7 +340,7 @@ public:
                 static ProtectedGameRef<float> fCutsceneBordersWidth2;
                 fCutsceneBordersWidth2.SetAddress(pattern.get_first<float>(4 + 16));
 
-                pattern = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? E8 ? ? ? ? BA");
+                pattern = pBorders2;
 
                 static ProtectedGameRef<float> fCutsceneBordersWidth3;
                 fCutsceneBordersWidth3.SetAddress(pattern.get_first<float>(4));
@@ -357,7 +348,7 @@ public:
                 static ProtectedGameRef<float> fCutsceneBordersWidth4;
                 fCutsceneBordersWidth4.SetAddress(pattern.get_first<float>(4 + 24));
 
-                pattern = hook::pattern("C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? C7 44 24 ? ? ? ? ? 7D");
+                pattern = pRadarMask;
 
                 static ProtectedGameRef<float> fRadarMaskWidth1;
                 fRadarMaskWidth1.SetAddress(pattern.get_first<float>(4));
@@ -372,14 +363,14 @@ public:
                 fRadarMaskHeight2.SetAddress(pattern.get_first<float>(4 + 40));
 
                 //graph of the dyno result issue #366 / #462
-                pattern = hook::pattern("6A ? 68 ? ? ? ? 68 ? ? ? ? 8B C8 E8 ? ? ? ? EB ? 33 C0 8B CF");
+                pattern = pDyno;
 
                 static ProtectedGameRef<std::array<float, 2>> fDynoResultOffset;
                 fDynoResultOffset.SetAddress(*pattern.get_first<std::array<float, 2>*>(8));
 
                 //controls screenshot aspect ratio issue #462
                 static auto Width43 = 0;
-                pattern = hook::pattern("DA 0D ? ? ? ? 55 56 8B F0 A1 ? ? ? ? 99"); //5C30AC
+                pattern = pControlsShot;
                 injector::WriteMemory(pattern.get_first(2), &Width43, true);
 
                 onResChange() += [](int Width, int Height)
@@ -459,9 +450,12 @@ public:
                 }
             }
 
-            if (nFMVWidescreenMode)
+            auto pFMV = hook::pattern("68 00 00 00 3F 68 00 00 00 3F 68 00 00 00 BF 68 00 00 00 BF 8B CB E8 ? ? ? ? 8B 44 24 18 8B CB");
+            PatternCheck fmv("Frontend FMV widescreen");
+            if (nFMVWidescreenMode) fmv.Need(pFMV, "movie quad");
+            if (nFMVWidescreenMode && fmv.Report())
             {
-                uint32_t* dword_536A1F = hook::pattern("68 00 00 00 3F 68 00 00 00 3F 68 00 00 00 BF 68 00 00 00 BF 8B CB E8 ? ? ? ? 8B 44 24 18 8B CB").count(1).get(0).get<uint32_t>(1);
+                uint32_t* dword_536A1F = pFMV.count(1).get(0).get<uint32_t>(1);
                 uint32_t  dword_536A24 = (uint32_t)dword_536A1F + 5;
                 uint32_t  dword_536A29 = (uint32_t)dword_536A1F + 10;
                 uint32_t  dword_536A2E = (uint32_t)dword_536A1F + 15;
@@ -473,30 +467,40 @@ public:
 
             if ((FEScale::fFEScale != 1.0f) || (FEScale::fFMVScale != 1.0f) || (FEScale::bAutoFitFE) || (FEScale::bAutoFitFMV))
             {
+                auto pSetMovie = hook::pattern("C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? E8 ? ? ? ? 68 ? ? ? ? E8");
+                auto pUnset1 = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 85 C0 C7 05 ? ? ? ? ? ? ? ? 8B E8");
+                auto pUnset2 = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 85 C0 C7 05 ? ? ? ? ? ? ? ? 8B D8");
+                auto pTransform = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? ? ? 83 C4 ? 6A ? 6A ? 50 FF 91");
+                auto pMovieStart = hook::pattern("A1 ? ? ? ? 8A 48 ? 84 C9 DE F9");
+                PatternCheck fe("Frontend FE / FMV scale");
+                fe.Need(pRenderTarget, "eSetCurrentRenderTarget"); fe.Need(pSetMovie, "movie start"); fe.Need(pUnset1, "movie end");
+                fe.Need(pUnset2, "movie end"); fe.Need(pTransform, "FE transform"); fe.Need(pMovieStart, "movie start crash fix");
+                if (!fe.Report()) return;
+                eSetCurrentRenderTarget = (decltype(eSetCurrentRenderTarget))injector::GetBranchDestination(pRenderTarget.get_first()).as_int();
                 FEScale::bEnabled = true;
 
-                auto pattern = hook::pattern("C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? C7 05 ? ? ? ? ? ? ? ? E8 ? ? ? ? 68 ? ? ? ? E8");
+                auto pattern = pSetMovie;
                 static auto SetMovieFlag = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
                 {
                     FEScale::SetMovieFlag();
                 });
 
-                pattern = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 85 C0 C7 05 ? ? ? ? ? ? ? ? 8B E8");
+                pattern = pUnset1;
                 static auto UnsetMovieFlag1 = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
                 {
                     FEScale::UnsetMovieFlag();
                 });
 
-                pattern = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? 85 C0 C7 05 ? ? ? ? ? ? ? ? 8B D8");
+                pattern = pUnset2;
                 static auto UnsetMovieFlag2 = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
                 {
                     FEScale::UnsetMovieFlag();
                 });
 
-                pattern = hook::pattern("E8 ? ? ? ? A1 ? ? ? ? ? ? 83 C4 ? 6A ? 6A ? 50 FF 91");
+                pattern = pTransform;
                 FEScale::hbSetTransformHook.fun = injector::MakeCALL(pattern.get_first(), FEScale::SetTransformHook).get();
 
-                pattern = hook::pattern("A1 ? ? ? ? 8A 48 ? 84 C9 DE F9");
+                pattern = pMovieStart;
                 static auto loc_5369CC = pattern.get_first(14);
                 static auto MovieStartHookCrashFix = safetyhook::create_mid(pattern.get_first(5), [](SafetyHookContext& regs)
                 {

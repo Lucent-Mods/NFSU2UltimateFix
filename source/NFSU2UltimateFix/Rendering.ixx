@@ -5,6 +5,7 @@ module;
 export module Rendering;
 
 import ComVars;
+import Diagnostics;
 import Resolution;
 
 // Movie colours ([MOVIES] VideoColors)
@@ -111,15 +112,29 @@ public:
                 auto pattern = hook::pattern("6A 50 52 8B 15 ? ? ? ? 6A 01 52 50 FF 51 40");   // 0x5B9B88: push 0x50 (BehaviorFlags)
                 if (pattern.size() == 1)
                     injector::WriteMemory<uint8_t>(pattern.get_first(1), 0x40, true);
+                else if (hook::pattern("6A 40 52 8B 15 ? ? ? ? 6A 01 52 50 FF 51 40").size() != 1)   // not already dropped by another mod
+                    DiagNote("Rendering: the device stays pure - CreateDevice's flags are not the game's v1.2 code (SMAA and brightness stay off)");
             }
 
+            // FOV: the hook starts 6 bytes before its pattern (cmp ecx, 1; mov eax, [ebp+58h]), so those bytes are compared
+            auto pFOV = hook::pattern("DB 40 18 C7 44 24 20 00 00 80 3F DA 70 14");
+            auto pFlt1 = hook::pattern("D8 3D ? ? ? ? D9 5C 24 1C DB 44 24 2C D8 4C 24 28 D8 0D ? ? ? ? E8");
+            auto pFlt2 = hook::pattern("D8 0D ? ? ? ? E8 ? ? ? ? 8B D8 53");
+            auto pFlt3 = hook::pattern("D8 3D ? ? ? ? D9 5C 24 38 D9 44 24 24 D8 64 24 30 D8 7C 24 24 D9 5C 24 34");
+            PatternCheck fov("Rendering FixFOV");
             if (bFixFOV)
+            {
+                if (fov.Need(pFOV, "projection FOV"))
+                    fov.Bytes(pFOV.get_first(-6), { 0x83, 0xF9, 0x01, 0x8B, 0x45, 0x58 }, "projection FOV start");
+                fov.Need(pFlt1, "FOV scale 1"); fov.Need(pFlt2, "FOV scale 2", 2); fov.Need(pFlt3, "FOV scale 3");
+            }
+            if (bFixFOV && fov.Report())
             {
                 static float flt1 = 0.0f;
                 static float flt2 = 0.0f;
                 static float flt3 = 0.0f;
 
-                uint32_t* dword_5C7F56 = hook::pattern("DB 40 18 C7 44 24 20 00 00 80 3F DA 70 14").count(1).get(0).get<uint32_t>(0);
+                uint32_t* dword_5C7F56 = pFOV.count(1).get(0).get<uint32_t>(0);
                 struct FOVHook
                 {
                     void operator()(injector::reg_pack& regs)
@@ -166,19 +181,23 @@ public:
                 injector::WriteMemory((uint32_t)dword_5C7F56 - 1, 0x9001F983, true); //cmp     ecx, 1
                 injector::MakeNOP((uint32_t)dword_5C7F56 + 3 + 8, 3, true); //nop fidiv
 
-                uint32_t* dword_5C7FE8 = hook::pattern("D8 3D ? ? ? ? D9 5C 24 1C DB 44 24 2C D8 4C 24 28 D8 0D ? ? ? ? E8").count(1).get(0).get<uint32_t>(2);
+                uint32_t* dword_5C7FE8 = pFlt1.count(1).get(0).get<uint32_t>(2);
                 injector::WriteMemory(dword_5C7FE8, &flt1, true);
 
                 // FOV being different in menus and in-game fix
-                uint32_t* dword_5C7FFA = hook::pattern("D8 0D ? ? ? ? E8 ? ? ? ? 8B D8 53").count(2).get(1).get<uint32_t>(2);
+                uint32_t* dword_5C7FFA = pFlt2.count(2).get(1).get<uint32_t>(2);
                 injector::WriteMemory(dword_5C7FFA, &flt2, true);
 
-                uint32_t* dword_5C801F = hook::pattern("D8 3D ? ? ? ? D9 5C 24 38 D9 44 24 24 D8 64 24 30 D8 7C 24 24 D9 5C 24 34").count(1).get(0).get<uint32_t>(2);
+                uint32_t* dword_5C801F = pFlt3.count(1).get(0).get<uint32_t>(2);
                 injector::WriteMemory(dword_5C801F, &flt3, true);
             }
 
-            //Rain droplets
+            //Rain droplets (the Y hook at +30 lies after the pattern: mov [esp+38h], eax; fadd [esp+8])
             auto pattern = hook::pattern("D9 44 24 0C D8 44 24 10 8B 44 24 08 8B 54 24 10 8B C8");
+            PatternCheck rain("Rendering rain droplets");
+            if (rain.Need(pattern, "rain droplets"))
+                rain.Bytes(pattern.get_first(30), { 0x89, 0x44, 0x24, 0x38, 0xD8, 0x44, 0x24, 0x08 }, "rain droplets Y");
+            if (!rain.Report()) return;
             struct RainDropletsHook
             {
                 void operator()(injector::reg_pack& regs)

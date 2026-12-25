@@ -18,11 +18,15 @@ module;
 #pragma pop_macro("_WIN32_WINNT")
 #include <deque>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <thread>
 #include <atomic>
 #include <vector>
 #include <string>
 #include <filesystem>
+#include <memory>
+#include <wrl/client.h>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
@@ -56,6 +60,7 @@ import Diagnostics;
 //     VP6 films get height / the texture's real height, which is the game's value for its own films and right for HD films.
 namespace MV
 {
+    using Microsoft::WRL::ComPtr;
     constexpr uintptr_t kOpen = 0x54BF70, kUpdate = 0x531DF0, kStop = 0x511BC0;
     constexpr uintptr_t kHolder = 0x8385C0, kTexInfo = 0x871B94, kD3DTex = 0x871BAC, kFreeHolder = 0x8709E8;
     constexpr uintptr_t kTexBuild = 0x48B220, kTexCreate = 0x5CE170, kTexName = 0x7A4124, kStamp = 0x5764B0;
@@ -70,18 +75,21 @@ namespace MV
 
     struct Player : IXAudio2VoiceCallback
     {
-        IMFSourceReader* reader = nullptr;
-        IXAudio2* xa = nullptr;
+        // COM objects as ComPtr; Close() lets them go in the order the film needs (voice, XAudio2, reader, D3D11).
+        // The two voices are no COM objects (DestroyVoice).
+        ComPtr<IMFSourceReader> reader;
+        ComPtr<IXAudio2> xa;
         IXAudio2MasteringVoice* master = nullptr;
         IXAudio2SourceVoice* voice = nullptr;
         UINT32 w = 0, h = 0, rate = 0, channels = 0;
+        UINT32 codedH = 0;                              // the decoded frame's height before the display crop (rows in the buffer)
         LONG stride = 0;                                // MF_MT_DEFAULT_STRIDE (negative: bottom-up rows) for a plain buffer
         // Hardware path: a separate D3D11 device, used only by Media Foundation (DXVA decoding + colour conversion on the GPU).
         // The decoded picture comes back through a staging texture. Without such a device the software path is used.
-        ID3D11Device* dev = nullptr;
-        ID3D11DeviceContext* ctx = nullptr;
-        IMFDXGIDeviceManager* dxgi = nullptr;
-        ID3D11Texture2D* staging = nullptr;
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<IMFDXGIDeviceManager> dxgi;
+        ComPtr<ID3D11Texture2D> staging;
         bool hw = false, allowHw = true;               // allowHw = false: retry on the CPU after the GPU open failed
 
         bool MakeDevice()
@@ -90,17 +98,22 @@ namespace MV
             if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                          levels, UINT(std::size(levels)), D3D11_SDK_VERSION, &dev, nullptr, &ctx)))
                 return false;
-            ID3D10Multithread* mt = nullptr;                // Media Foundation and the staging copy share the context
-            if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
+            ComPtr<ID3D10Multithread> mt;                   // Media Foundation and the staging copy share the context
+            if (SUCCEEDED(ctx.As(&mt))) mt->SetMultithreadProtected(TRUE);
             UINT token = 0;
-            return SUCCEEDED(MFCreateDXGIDeviceManager(&token, &dxgi)) && SUCCEEDED(dxgi->ResetDevice(dev, token));
+            return SUCCEEDED(MFCreateDXGIDeviceManager(&token, &dxgi)) && SUCCEEDED(dxgi->ResetDevice(dev.Get(), token));
         }
         bool hasAudio = false, voiceStarted = false;
         std::thread worker;
         std::mutex m;
+        std::condition_variable wake;                   // the worker waits on it: a frame shown, a sound buffer played, stop
         std::deque<Frame> frames;                       // decoded, by time; at most kQueue
+        // Spare w * h frame buffers, under m. A frame's buffer comes back here once it is shown or skipped,
+        // so a film allocates only as many as are in flight at once (queue + one being decoded + one shown).
+        std::vector<std::vector<uint32_t>> spare;
         std::deque<std::vector<BYTE>> audio;            // submitted to the voice, freed in OnBufferEnd
         std::atomic<bool> stop{ false }, videoEnd{ false }, audioEnd{ false };
+        std::atomic<bool> outOfMemory{ false };         // a frame buffer could not be allocated: the film stops
         std::atomic<int> queued{ 0 };
         LARGE_INTEGER qpf{}, t0{};                      // clock without sound
         double soundEndClock = -1.0; LARGE_INTEGER soundEndAt{};   // once the sound has played out, the clock runs on in real time
@@ -109,7 +122,7 @@ namespace MV
         static constexpr size_t kQueue = 6;
 
         // IXAudio2VoiceCallback
-        void STDMETHODCALLTYPE OnBufferEnd(void*) override { std::lock_guard l(m); if (!audio.empty()) audio.pop_front(); --queued; }
+        void STDMETHODCALLTYPE OnBufferEnd(void*) override { { std::lock_guard l(m); if (!audio.empty()) audio.pop_front(); --queued; } wake.notify_one(); }
         void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32) override {}
         void STDMETHODCALLTYPE OnVoiceProcessingPassEnd() override {}
         void STDMETHODCALLTYPE OnStreamEnd() override {}
@@ -119,32 +132,33 @@ namespace MV
 
         bool Open(const std::wstring& path)
         {
-            IMFAttributes* attr = nullptr;
+            ComPtr<IMFAttributes> attr;
             hw = allowHw && MakeDevice();
             MFCreateAttributes(&attr, 3);
             if (hw)
             {
-                attr->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi);
+                attr->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgi.Get());
                 attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
                 attr->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);   // decoder + RGB32 conversion on the GPU
             }
             else attr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);          // H.264 -> RGB32 on the CPU
-            const HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attr, &reader);
-            attr->Release();
+            const HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attr.Get(), &reader);
+            attr.Reset();
             if (FAILED(hr)) return false;
             reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
             reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-            IMFMediaType* vt = nullptr;
+            ComPtr<IMFMediaType> vt;
             MFCreateMediaType(&vt);
             vt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             vt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            const bool videoOk = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, vt));
-            vt->Release();
+            const bool videoOk = SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, vt.Get()));
+            vt.Reset();
             if (!videoOk) return false;
-            IMFMediaType* cur = nullptr;
+            ComPtr<IMFMediaType> cur;
             if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) return false;
-            MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h);
-            stride = LONG(MFGetAttributeUINT32(cur, MF_MT_DEFAULT_STRIDE, w * 4));
+            MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &w, &h);
+            codedH = h;
+            stride = LONG(MFGetAttributeUINT32(cur.Get(), MF_MT_DEFAULT_STRIDE, w * 4));
             MFVideoArea area = {};                      // H.264 codes 16-line blocks: 1080 of 1088 lines are the picture
             if (SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr)) &&
                 area.OffsetX.value == 0 && area.OffsetY.value == 0 && area.Area.cx > 0 && area.Area.cy > 0 &&
@@ -152,22 +166,22 @@ namespace MV
             {
                 w = UINT32(area.Area.cx); h = UINT32(area.Area.cy);
             }
-            cur->Release();
+            cur.Reset();
             if (!w || !h) return false;
 
             if (SUCCEEDED(reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE)))
             {
-                IMFMediaType* at = nullptr;
+                ComPtr<IMFMediaType> at;
                 MFCreateMediaType(&at);
                 at->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
                 at->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
                 at->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-                if (SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, at)) &&
+                if (SUCCEEDED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, at.Get())) &&
                     SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &cur)))
                 {
-                    rate = MFGetAttributeUINT32(cur, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
-                    channels = MFGetAttributeUINT32(cur, MF_MT_AUDIO_NUM_CHANNELS, 0);
-                    cur->Release();
+                    rate = MFGetAttributeUINT32(cur.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+                    channels = MFGetAttributeUINT32(cur.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+                    cur.Reset();
                     WAVEFORMATEX wf = {};
                     wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = WORD(channels); wf.nSamplesPerSec = rate; wf.wBitsPerSample = 16;
                     wf.nBlockAlign = WORD(channels * 2); wf.nAvgBytesPerSec = rate * wf.nBlockAlign;
@@ -176,35 +190,65 @@ namespace MV
                     if (hasAudio)
                     {
                         // The game's master volume: EAXSound [0x82B884] +0x38 -> AudioSettings (0x83AA28), +0 master 0..1.
-                        if (const uint8_t* snd = *reinterpret_cast<uint8_t* const*>(0x82B884))
+                        if (const uint8_t* snd = Game::pEAXSound ? *Game::pEAXSound : nullptr)
                             if (const float* as = *reinterpret_cast<const float* const*>(snd + 0x38))
                                 if (as[0] >= 0.0f && as[0] <= 1.0f) voice->SetVolume(as[0]);
                     }
                 }
-                at->Release();
+                at.Reset();
                 if (!hasAudio) reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, FALSE);
             }
+            spare.reserve(kQueue + 2);                  // room for every buffer in flight: giving one back never allocates
             // Decode the first frame now. If Windows cannot decode the stream (H.264 High 4:4:4, 10 bit, ...) the VP6 plays.
             for (int i = 0; i < 8 && frames.empty() && !videoEnd; ++i) ReadVideo();   // a gap (stream tick) yields no sample
             if (frames.empty()) return false;
             QueryPerformanceFrequency(&qpf);
-            worker = std::thread([this] { Decode(); });
+            worker = std::thread([this]
+            {
+                try { Decode(); }
+                catch (const std::bad_alloc&) { outOfMemory = true; videoEnd = true; audioEnd = true; }   // the film ends instead of the game
+            });
             return true;
+        }
+
+        // A w * h buffer: a spare one, else a new one. Empty when the memory is not there.
+        std::vector<uint32_t> TakeBuffer()
+        {
+            std::vector<uint32_t> px;
+            {
+                std::lock_guard l(m);
+                if (!spare.empty()) { px = std::move(spare.back()); spare.pop_back(); }
+            }
+            if (px.empty())
+            {
+                try { px.resize(size_t(w) * h); }
+                catch (const std::bad_alloc&) { px = {}; }
+            }
+            return px;
+        }
+        void GiveBack(std::vector<uint32_t>&& px)        // under m
+        {
+            if (!px.empty()) spare.push_back(std::move(px));
         }
 
         // Reads one video sample into the queue. Returns false at a decoder error or the stream's end.
         bool ReadVideo()
         {
-            DWORD index = 0, flags = 0; LONGLONG pts = 0; IMFSample* s = nullptr;
+            DWORD index = 0, flags = 0; LONGLONG pts = 0; ComPtr<IMFSample> s;
             if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &index, &flags, &pts, &s)) || (flags & MF_SOURCE_READERF_ERROR))
             {
-                if (s) s->Release();
                 videoEnd = true;
                 return false;
             }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) { videoEnd = true; if (s) s->Release(); return false; }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) { videoEnd = true; return false; }
             if (!s) return true;                        // a gap: no frame this time
-            Frame f; f.pts = pts; f.px.assign(size_t(w) * h, 0xFF000000u);
+            Frame f; f.pts = pts; f.px = TakeBuffer();
+            if (f.px.empty())                           // no memory for the frame: stop the film, as at a decoder error
+            {
+                outOfMemory = true; videoEnd = true; audioEnd = true;
+                return false;
+            }
+            bool copied = false;                        // every pixel written; otherwise the frame is black, as a new buffer was
             auto copy = [&](const BYTE* line, LONG pitch)
             {
                 for (UINT32 y = 0; y < h; ++y)
@@ -213,18 +257,19 @@ namespace MV
                     uint32_t* dst = f.px.data() + size_t(y) * w;
                     for (UINT32 x = 0; x < w; ++x) dst[x] = src[x] | 0xFF000000u;   // X8R8G8B8 -> opaque A8R8G8B8
                 }
+                copied = true;
             };
-            IMFMediaBuffer* b = nullptr;
+            ComPtr<IMFMediaBuffer> b;
             if (SUCCEEDED(s->GetBufferByIndex(0, &b)))
             {
-                IMF2DBuffer* b2 = nullptr;
-                IMFDXGIBuffer* gb = nullptr;
+                ComPtr<IMF2DBuffer> b2;
+                ComPtr<IMFDXGIBuffer> gb;
                 BYTE* line = nullptr; LONG pitch = 0; DWORD len = 0;
                 bool got = false;
-                if (hw && SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&gb))))
+                if (hw && SUCCEEDED(b.As(&gb)))
                 {
                     // A texture (array slice) on the separate D3D11 device: copy to the staging texture, map, read.
-                    ID3D11Texture2D* tex = nullptr; UINT slice = 0;
+                    ComPtr<ID3D11Texture2D> tex; UINT slice = 0;
                     if (SUCCEEDED(gb->GetResource(IID_PPV_ARGS(&tex))) && SUCCEEDED(gb->GetSubresourceIndex(&slice)))
                     {
                         D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
@@ -238,34 +283,35 @@ namespace MV
                         if (staging)
                         {
                             const D3D11_BOX box = { 0, 0, 0, w, h, 1 };
-                            ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, slice, &box);
+                            ctx->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex.Get(), slice, &box);
                             D3D11_MAPPED_SUBRESOURCE ms;
-                            if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &ms)))
+                            if (SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &ms)))
                             {
                                 copy(static_cast<const BYTE*>(ms.pData), LONG(ms.RowPitch));
-                                ctx->Unmap(staging, 0);
+                                ctx->Unmap(staging.Get(), 0);
                                 got = true;
                             }
                         }
                     }
-                    if (tex) tex->Release();
-                    gb->Release();
                 }
-                if (!got && SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&b2))) && SUCCEEDED(b2->Lock2D(&line, &pitch)))
+                if (!got && SUCCEEDED(b.As(&b2)) && SUCCEEDED(b2->Lock2D(&line, &pitch)))
                 {
                     copy(line, pitch);
                     b2->Unlock2D();
                 }
                 else if (!got && SUCCEEDED(b->Lock(&line, nullptr, &len)))   // a plain buffer: rows by the type's stride
                 {
+                    // Bottom-up rows: the coded frame's top row is the last one in the buffer, so the start row counts
+                    // from the coded height (1088), not from the cropped picture (1080).
                     const LONG st = stride ? stride : LONG(w * 4), as = st < 0 ? -st : st;
-                    if (len >= DWORD(as) * h) copy(st < 0 ? line + size_t(h - 1) * as : line, st);
+                    const UINT32 rows = st < 0 ? codedH : h;
+                    if (len >= DWORD(as) * rows) copy(st < 0 ? line + size_t(rows - 1) * as : line, st);
                     b->Unlock();
                 }
-                if (b2) b2->Release();
-                b->Release();
             }
-            s->Release();
+            b.Reset();
+            s.Reset();
+            if (!copied) std::fill(f.px.begin(), f.px.end(), 0xFF000000u);
             std::lock_guard l(m);
             frames.push_back(std::move(f));
             return true;
@@ -282,30 +328,33 @@ namespace MV
                     if (videoFull && audioFull)
                     {
                         if (videoEnd && (audioEnd || !hasAudio)) return;
-                        l.unlock(); Sleep(2); continue;
+                        // Woken when a frame is taken, a sound buffer ends or the film stops; the old 2 ms poll stays as a safety net.
+                        wake.wait_for(l, std::chrono::milliseconds(2));
+                        continue;
                     }
                 }
                 size_t pending;
                 { std::lock_guard l(m); pending = frames.size(); }
                 if (!videoEnd && pending < kQueue) { ReadVideo(); continue; }
                 const DWORD stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM;
-                DWORD index = 0, flags = 0; LONGLONG pts = 0; IMFSample* s = nullptr;
+                DWORD index = 0, flags = 0; LONGLONG pts = 0; ComPtr<IMFSample> s;
                 if (FAILED(reader->ReadSample(stream, 0, &index, &flags, &pts, &s))) { audioEnd = true; continue; }
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
                 {
                     audioEnd = true;
-                    if (s) s->Release();
                     continue;
                 }
                 if (!s) continue;
                 {
-                    IMFMediaBuffer* cb = nullptr;
+                    ComPtr<IMFMediaBuffer> cb;
                     if (SUCCEEDED(s->ConvertToContiguousBuffer(&cb)))
                     {
                         BYTE* p = nullptr; DWORD len = 0;
                         if (SUCCEEDED(cb->Lock(&p, nullptr, &len)) && len)
                         {
-                            std::vector<BYTE> data(p, p + len);
+                            std::vector<BYTE> data;
+                            try { data.assign(p, p + len); }
+                            catch (const std::bad_alloc&) { cb->Unlock(); throw; }   // nothing left locked; cb and s go with the unwinding
                             cb->Unlock();
                             XAUDIO2_BUFFER xb = {};
                             std::lock_guard l(m);
@@ -314,10 +363,8 @@ namespace MV
                             ++queued;
                             if (FAILED(voice->SubmitSourceBuffer(&xb))) { audio.pop_back(); --queued; }
                         }
-                        cb->Release();
                     }
                 }
-                s->Release();
             }
         }
 
@@ -343,18 +390,20 @@ namespace MV
 
         void Close()
         {
-            stop = true;
+            { std::lock_guard l(m); stop = true; }
+            wake.notify_all();
             if (worker.joinable()) worker.join();
             if (voice) { voice->Stop(); voice->FlushSourceBuffers(); voice->DestroyVoice(); voice = nullptr; }
             if (master) { master->DestroyVoice(); master = nullptr; }
-            if (xa) { xa->Release(); xa = nullptr; }
-            if (reader) { reader->Release(); reader = nullptr; }
-            if (staging) { staging->Release(); staging = nullptr; }
-            if (dxgi) { dxgi->Release(); dxgi = nullptr; }
-            if (ctx) { ctx->Release(); ctx = nullptr; }
-            if (dev) { dev->Release(); dev = nullptr; }
+            xa.Reset();
+            reader.Reset();
+            staging.Reset();
+            dxgi.Reset();
+            ctx.Reset();
+            dev.Reset();
             std::lock_guard l(m);
             frames.clear(); audio.clear();
+            std::vector<std::vector<uint32_t>>().swap(spare);   // the buffers go now, not when the retired player is deleted
         }
     };
 
@@ -435,18 +484,21 @@ namespace MV
             const std::wstring mp4 = Mp4Path(name);
             if (!mp4.empty())
             {
-                auto* pl = new Player();
-                if (pl->Open(mp4)) { OpenAs(gp, pl, name, arg2, mp4); return; }
+                // owned here until OpenAs hands it to `active` (plain pointers from there: deleted by Retire, never at exit)
+                auto pl = std::make_unique<Player>();
+                if (pl->Open(mp4)) { OpenAs(gp, pl.release(), name, arg2, mp4); return; }
                 if (pl->hw)                                 // some drivers refuse the GPU path: retry on the CPU
                 {
-                    pl->Close(); delete pl;
-                    pl = new Player(); pl->allowHw = false;
-                    if (pl->Open(mp4)) { OpenAs(gp, pl, name, arg2, mp4); return; }
+                    pl->Close(); pl.reset();
+                    pl = std::make_unique<Player>(); pl->allowHw = false;
+                    if (pl->Open(mp4)) { OpenAs(gp, pl.release(), name, arg2, mp4); return; }
                 }
-                DiagNote("Movies: %s could not be decoded by Windows (Media Foundation; H.264 must be Baseline / Main / High, 8 bit 4:2:0) - the VP6 plays",
-                         std::filesystem::path(mp4).filename().string().c_str());
+                if (pl->outOfMemory)
+                    DiagNote("Movies: %s - no memory for its %ux%u frames - the VP6 plays", std::filesystem::path(mp4).filename().string().c_str(), pl->w, pl->h);
+                else
+                    DiagNote("Movies: %s could not be decoded by Windows (Media Foundation; H.264 must be Baseline / Main / High, 8 bit 4:2:0) - the VP6 plays",
+                             std::filesystem::path(mp4).filename().string().c_str());
                 pl->Close();
-                delete pl;
             }
         }
         shOpen.unsafe_thiscall<void>(gp, name, arg2, border);
@@ -475,12 +527,18 @@ namespace MV
             std::lock_guard l(pl.m);
             while (!pl.frames.empty() && pl.frames.front().pts <= now)
             {
+                if (have) pl.GiveBack(std::move(show.px));   // overtaken: its buffer is reused
                 show = std::move(pl.frames.front());
                 pl.frames.pop_front();
                 have = true;
             }
         }
-        if (have) Upload(pl, show);
+        if (have)
+        {
+            Upload(pl, show);
+            { std::lock_guard l(pl.m); pl.GiveBack(std::move(show.px)); }
+            pl.wake.notify_one();                       // room in the queue: the worker decodes on
+        }
         bool done;
         {
             std::lock_guard l(pl.m);
@@ -488,7 +546,8 @@ namespace MV
         }
         if (done)
         {
-            DiagNote("Movies: the MP4 ended at %.2f s", pl.Clock());
+            if (pl.outOfMemory) DiagNote("Movies: the MP4 stopped at %.2f s - no memory for its %ux%u frames", pl.Clock(), pl.w, pl.h);
+            else DiagNote("Movies: the MP4 ended at %.2f s", pl.Clock());
             Retire();                                   // the game now tears down its player and the texture (0x5660F0)
         }
         return done;

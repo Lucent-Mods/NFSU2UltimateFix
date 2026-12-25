@@ -174,8 +174,10 @@ public:
             if (bFixNOSTrailLength)
             {
                 auto pattern = hook::pattern("E8 ? ? ? ? 8B 15 ? ? ? ? 8B 47");
-                const uintptr_t fn = injector::GetBranchDestination(pattern.get_first()).as_int();   // 0x61AD80: mov eax, [eFrameCounter]
-                if (*reinterpret_cast<const uint8_t*>(fn) == 0xA1)
+                PatternCheck chk("NOSTrailFix trail length");
+                chk.Need(pattern, "UpdateCarStreakingFlares call");
+                const uintptr_t fn = chk.Report() ? injector::GetBranchDestination(pattern.get_first()).as_int() : 0;   // 0x61AD80: mov eax, [eFrameCounter]
+                if (fn && *reinterpret_cast<const uint8_t*>(fn) == 0xA1)
                 {
                     pFrameCounter = *reinterpret_cast<const uint32_t* const*>(fn + 1);
                     shUpdateCarStreakingFlares = safetyhook::create_inline(fn, UpdateCarStreakingFlares);

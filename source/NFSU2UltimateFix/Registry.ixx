@@ -6,6 +6,7 @@ module;
 export module Registry;
 
 import ComVars;
+import Diagnostics;
 
 static std::filesystem::path CustomUserDir;
 static bool bUseCustomUserDir = false;
@@ -80,18 +81,7 @@ public:
                 decltype(&RegDeleteKeyA)    fRegDeleteKeyA,
                 decltype(&RegEnumKeyA)      fRegEnumKeyA)
             {
-                static auto IsCallerFromModule = [](HMODULE hModule) -> bool
-                {
-                    for (const auto& entry : std::stacktrace::current(1, 4))
-                    {
-                        HMODULE hCaller = NULL;
-                        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)entry.native_handle(), &hCaller) && hCaller == hModule)
-                            return true;
-                    }
-                    return false;
-                };
-
+                // Inline-hook fallback: calls from the game go to the wrapper (HookRoute, ComVars).
                 static decltype(&RegCloseKey)      sRegCloseKey;
                 static decltype(&RegCreateKeyA)    sRegCreateKeyA;
                 static decltype(&RegOpenKeyA)      sRegOpenKeyA;
@@ -117,71 +107,61 @@ public:
                 static SafetyHookInline shRegCloseKey = {};
                 shRegCloseKey = safetyhook::create_inline(RegCloseKey, static_cast<decltype(&RegCloseKey)>([](HKEY hKey) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegCloseKey(hKey);
-                    return shRegCloseKey.stdcall<LSTATUS>(hKey);
+                    return HookRoute<LSTATUS>(sRegCloseKey, shRegCloseKey, hKey);
                 }));
 
                 static SafetyHookInline shRegCreateKeyA = {};
                 shRegCreateKeyA = safetyhook::create_inline(RegCreateKeyA, static_cast<decltype(&RegCreateKeyA)>([](HKEY hKey, LPCSTR lpSubKey, PHKEY phkResult) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegCreateKeyA(hKey, lpSubKey, phkResult);
-                    return shRegCreateKeyA.stdcall<LSTATUS>(hKey, lpSubKey, phkResult);
+                    return HookRoute<LSTATUS>(sRegCreateKeyA, shRegCreateKeyA, hKey, lpSubKey, phkResult);
                 }));
 
                 static SafetyHookInline shRegOpenKeyA = {};
                 shRegOpenKeyA = safetyhook::create_inline(RegOpenKeyA, static_cast<decltype(&RegOpenKeyA)>([](HKEY hKey, LPCSTR lpSubKey, PHKEY phkResult) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegOpenKeyA(hKey, lpSubKey, phkResult);
-                    return shRegOpenKeyA.stdcall<LSTATUS>(hKey, lpSubKey, phkResult);
+                    return HookRoute<LSTATUS>(sRegOpenKeyA, shRegOpenKeyA, hKey, lpSubKey, phkResult);
                 }));
 
                 static SafetyHookInline shRegOpenKeyExA = {};
                 shRegOpenKeyExA = safetyhook::create_inline(RegOpenKeyExA, static_cast<decltype(&RegOpenKeyExA)>([](HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegOpenKeyExA(hKey, lpSubKey, ulOptions, samDesired, phkResult);
-                    return shRegOpenKeyExA.stdcall<LSTATUS>(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+                    return HookRoute<LSTATUS>(sRegOpenKeyExA, shRegOpenKeyExA, hKey, lpSubKey, ulOptions, samDesired, phkResult);
                 }));
 
                 static SafetyHookInline shRegCreateKeyExA = {};
                 shRegCreateKeyExA = safetyhook::create_inline(RegCreateKeyExA, static_cast<decltype(&RegCreateKeyExA)>([](HKEY hKey, LPCSTR lpSubKey, DWORD Reserved, LPSTR lpClass, DWORD dwOptions, REGSAM samDesired, CONST LPSECURITY_ATTRIBUTES lpSA, PHKEY phkResult, LPDWORD lpdwDisp) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegCreateKeyExA(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSA, phkResult, lpdwDisp);
-                    return shRegCreateKeyExA.stdcall<LSTATUS>(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSA, phkResult, lpdwDisp);
+                    return HookRoute<LSTATUS>(sRegCreateKeyExA, shRegCreateKeyExA, hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSA, phkResult, lpdwDisp);
                 }));
 
                 static SafetyHookInline shRegQueryValueExA = {};
                 shRegQueryValueExA = safetyhook::create_inline(RegQueryValueExA, static_cast<decltype(&RegQueryValueExA)>([](HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegQueryValueExA(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
-                    return shRegQueryValueExA.stdcall<LSTATUS>(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+                    return HookRoute<LSTATUS>(sRegQueryValueExA, shRegQueryValueExA, hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
                 }));
 
                 static SafetyHookInline shRegSetValueExA = {};
                 shRegSetValueExA = safetyhook::create_inline(RegSetValueExA, static_cast<decltype(&RegSetValueExA)>([](HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType, const BYTE* lpData, DWORD cbData) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegSetValueExA(hKey, lpValueName, Reserved, dwType, lpData, cbData);
-                    return shRegSetValueExA.stdcall<LSTATUS>(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+                    return HookRoute<LSTATUS>(sRegSetValueExA, shRegSetValueExA, hKey, lpValueName, Reserved, dwType, lpData, cbData);
                 }));
 
                 static SafetyHookInline shRegQueryValueA = {};
                 shRegQueryValueA = safetyhook::create_inline(RegQueryValueA, static_cast<decltype(&RegQueryValueA)>([](HKEY hKey, LPCSTR lpSubKey, LPSTR lpData, PLONG lpcbData) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegQueryValueA(hKey, lpSubKey, lpData, lpcbData);
-                    return shRegQueryValueA.stdcall<LSTATUS>(hKey, lpSubKey, lpData, lpcbData);
+                    return HookRoute<LSTATUS>(sRegQueryValueA, shRegQueryValueA, hKey, lpSubKey, lpData, lpcbData);
                 }));
 
                 static SafetyHookInline shRegDeleteKeyA = {};
                 shRegDeleteKeyA = safetyhook::create_inline(RegDeleteKeyA, static_cast<decltype(&RegDeleteKeyA)>([](HKEY hKey, LPCSTR lpSubKey)->LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegDeleteKeyA(hKey, lpSubKey);
-                    return shRegDeleteKeyA.stdcall<LSTATUS>(hKey, lpSubKey);
+                    return HookRoute<LSTATUS>(sRegDeleteKeyA, shRegDeleteKeyA, hKey, lpSubKey);
                 }));
 
                 static SafetyHookInline shRegEnumKeyA = {};
                 shRegEnumKeyA = safetyhook::create_inline(RegEnumKeyA, static_cast<decltype(&RegEnumKeyA)>([](HKEY hKey, DWORD dwIndex, LPSTR lpName, DWORD cchName) -> LSTATUS
                 {
-                    if (IsCallerFromModule(GetModuleHandleA(NULL))) return sRegEnumKeyA(hKey, dwIndex, lpName, cchName);
-                    return shRegEnumKeyA.stdcall<LSTATUS>(hKey, dwIndex, lpName, cchName);
+                    return HookRoute<LSTATUS>(sRegEnumKeyA, shRegEnumKeyA, hKey, dwIndex, lpName, cchName);
                 }));
             };
 
@@ -194,9 +174,15 @@ public:
                 }
                 else
                 {
-                    char szSettingsSavePath[MAX_PATH];
-                    SHGetFolderPathA(NULL, CSIDL_PERSONAL | CSIDL_FLAG_CREATE, NULL, 0, szSettingsSavePath);
-                    SettingsSavePath = szSettingsSavePath;
+                    char szSettingsSavePath[MAX_PATH] = {};
+                    if (const HRESULT hr = SHGetFolderPathA(NULL, CSIDL_PERSONAL | CSIDL_FLAG_CREATE, NULL, 0, szSettingsSavePath); SUCCEEDED(hr))
+                        SettingsSavePath = szSettingsSavePath;
+                    else
+                    {
+                        // no Documents folder (the buffer is undefined then): the game folder
+                        SettingsSavePath = GetExeModulePath<std::filesystem::path>();
+                        DiagNote("Registry: the Documents folder was not found (0x%08lX) - Settings.ini goes to the game folder", hr);
+                    }
                 }
 
                 SettingsSavePath.append("NFS Underground 2");

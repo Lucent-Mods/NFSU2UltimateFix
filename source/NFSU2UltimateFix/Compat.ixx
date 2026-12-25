@@ -6,6 +6,7 @@ export module Compat;
 
 import ComVars;
 import Comfort;
+import Diagnostics;
 import Input;
 
 export namespace XtendedInput
@@ -40,6 +41,8 @@ namespace XtendedInputCompat
     HMODULE            hXInputLib = nullptr;
     PFN_XInputGetState pfnXInputGetState = nullptr;
     bool               bActive = false;
+    bool               bPadConnected = false;
+    DWORD              nextPollMs = GetTickCount();   // a missing pad is asked again only every second (XInput is slow then)
 
     // Mouse delta tracking
     POINT ptLastCursor = {};
@@ -69,7 +72,11 @@ namespace XtendedInputCompat
 
         // --- Right stick via XInput (port 0) ---
         XI_STATE state = {};
-        if (bActive && pfnXInputGetState(0, &state) == 0 /*ERROR_SUCCESS*/)
+        const DWORD now = GetTickCount();
+        const bool ask = bActive && (bPadConnected || int32_t(now - nextPollMs) >= 0);
+        bPadConnected = ask && pfnXInputGetState(0, &state) == 0 /*ERROR_SUCCESS*/;
+        if (ask && !bPadConnected) nextPollMs = now + 1000;
+        if (bPadConnected)
         {
             // Convert XInput signed (-32768..32767) to DInput unsigned (0..65535)
             // DInput Y axis is inverted (down = higher value), XInput Y up = positive
@@ -153,6 +160,9 @@ void Init()
         );
 
     auto pattern = hook::pattern("85 C0 74 ? 8D 44 24 ? 50 FF 15");
+    PatternCheck chk("Compat cursor counter");
+    chk.Need(pattern, "ShowCursor call");
+    if (!chk.Report()) return;
     static auto ShowCursorHook = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
     {
         // The ShowCursor counter is pinned to exactly -1 or 0.

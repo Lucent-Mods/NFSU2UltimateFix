@@ -43,7 +43,6 @@ module;
 #define VK_GAMEPAD_RIGHT_THUMBSTICK_RIGHT 0xD9
 #define VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT 0xDA
 #endif
-#include "xinput/StringHash.h"
 #include "xinput/NFSU2_EventNames.h"
 #include "xinput/NFSU_XtendedInput_XInputConfig.h"
 #include "xinput/NFSU_XtendedInput_VKHash.h"
@@ -124,7 +123,7 @@ namespace IN
     XInputGetState_t pXInputGetState = nullptr;
     XINPUT_GAMEPAD pad = {};
     bool padConnected = false;
-    DWORD nextPollMs = 0;                      // a missing pad is asked again only every second (XInput is slow then)
+    DWORD nextPollMs = GetTickCount();         // a missing pad is asked again only every second (XInput is slow then)
 
     // settings
     SHORT shiftThreshold = SHORT(0.75f * 0x7FFF), stickDigitalThreshold = SHORT(0.50f * 0x7FFF);
@@ -142,7 +141,6 @@ namespace IN
     uint8_t* pJoystickTypeP1 = reinterpret_cast<uint8_t*>(0x864788);
     uint8_t* pJoystickTypeP2 = reinterpret_cast<uint8_t*>(0x864789);
     int* pDeviceCount = reinterpret_cast<int*>(0x870764);
-    HWND* pGameHwnd = reinterpret_cast<HWND*>(0x870990);
     void(__cdecl* InitJoystick)() = reinterpret_cast<void(__cdecl*)()>(0x579550);
     void(__cdecl* FESendKeystroke)(unsigned int) = reinterpret_cast<void(__cdecl*)(unsigned int)>(0x55DBD0);
 
@@ -163,7 +161,8 @@ namespace IN
         XINPUT_STATE st = {};
         const DWORD now = GetTickCount();
         bPadIsPlayStation = DualSenseRead(st.Gamepad);   // a DualSense first: the XInput pad then is not read (Steam Input would double it)
-        if (bPadIsPlayStation || (pXInputGetState && (padConnected || now >= nextPollMs) && pXInputGetState(0, &st) == ERROR_SUCCESS))
+        const bool due = int32_t(now - nextPollMs) >= 0;   // wrap-safe (GetTickCount wraps after 49.7 days)
+        if (bPadIsPlayStation || (pXInputGetState && (padConnected || due) && pXInputGetState(0, &st) == ERROR_SUCCESS))
         {
             padConnected = true;
             pad = st.Gamepad;
@@ -172,7 +171,7 @@ namespace IN
         }
         else
         {
-            if (padConnected || now >= nextPollMs) nextPollMs = now + 1000;
+            if (padConnected || due) nextPollMs = now + 1000;
             padConnected = false;
             pad = {};
         }
@@ -330,7 +329,8 @@ namespace IN
     // ---------------------------------------------------------------- per frame (replaces the call 0x5D2C97)
     void __stdcall ReadControllerData()
     {
-        bFocus = *pGameHwnd && GetForegroundWindow() == *pGameHwnd;
+        const HWND game = hWnd;                // the game window 0x870990 (ComVars)
+        bFocus = game && GetForegroundWindow() == game;
         ReadPad();
         if (*pDeviceCount != (padConnected ? 2 : 1)) memset(pressPort, -1, sizeof(pressPort));   // a port stops being polled
         *pDeviceCount = padConnected ? 2 : 1;
@@ -363,7 +363,7 @@ namespace IN
     // the game's FE mouse block (0x8763D4..): position in 640x480 space, orbit delta, three buttons x three flags
     void __cdecl UpdateFECursorPos()
     {
-        HWND w = *pGameHwnd;
+        HWND w = hWnd;
         if (!w) return;
         POINT p; GetCursorPos(&p);
         ScreenToClient(w, &p);                 // the client area (XtendedInput took the window rect: off by the border in a window)
@@ -378,7 +378,7 @@ namespace IN
         *reinterpret_cast<int*>(0x8763E4) = noOrbit ? 0 : x - *curX;
         *reinterpret_cast<int*>(0x8763E8) = noOrbit ? 0 : y - *curY;
         if (x != *curX || y != *curY) { lastMouseMove = timeGetTime(); Cursor(true); }
-        else if (lastMouseMove + kMouseHideMs < timeGetTime()) Cursor(false);
+        else if (timeGetTime() - lastMouseMove > kMouseHideMs) Cursor(false);   // elapsed time: wrap-safe
         *curX = x; *curY = y;
 
         // a click lasts exactly one loop (the game reads it eagerly); the first flag stays while held (car orbit)
@@ -419,7 +419,10 @@ namespace IN
     BYTE KeyFromName(const std::string& s)
     {
         if (BYTE vk = ConvertVKNameToValue(s.c_str())) return vk;
-        return s.size() == 1 ? BYTE(toupper(static_cast<unsigned char>(s[0]))) : 0;
+        // A single character is a letter or digit key, as KeyName writes them. Anything else ("," or a Latin-1 letter)
+        // would be another key's code or past the end of the name tables (255 entries).
+        const int c = s.size() == 1 ? toupper(static_cast<unsigned char>(s[0])) : 0;
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ? BYTE(c) : 0;
     }
 
     uint8_t replayFlag[MAX_JOY_EVENT] = {};
@@ -743,7 +746,6 @@ namespace IN
     }
 
     // ---------------------------------------------------------------- install
-    bool Bytes(uintptr_t at, std::initializer_list<uint8_t> b) { return std::equal(b.begin(), b.end(), reinterpret_cast<const uint8_t*>(at)); }
     bool CallTo(uintptr_t at, uintptr_t target) { return *reinterpret_cast<const uint8_t*>(at) == 0xE8 && injector::GetBranchDestination(at).as_int() == target; }
 
     void Install()

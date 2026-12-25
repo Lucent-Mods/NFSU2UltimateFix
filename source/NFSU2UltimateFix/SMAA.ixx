@@ -3,6 +3,7 @@ module;
 #include <stdafx.h>
 #include <d3d9.h>
 #include <cstring>
+#include <wrl/client.h>
 #include "smaa/SmaaEdgeVS.h"
 #include "smaa/SmaaEdgePS.h"
 #include "smaa/SmaaBlendVS.h"
@@ -27,6 +28,7 @@ import Diagnostics;
 
 namespace SM
 {
+    using Microsoft::WRL::ComPtr;
     bool bEnabled = true;
     bool bHooked = false;                    // the HUD stage hook is in (the INI value only decides whether it works)
     bool bDoneThisFrame = false;
@@ -134,11 +136,13 @@ namespace SM
         if (!bEnabled || bFailed || bDoneThisFrame) return;
         IDirect3DDevice9* d = Direct3DDevice;
         if (!d) return;
+        if (IsPureDevice(d)) { bFailed = true; DiagNote("SMAA: OFF - the device's states cannot be read (pure device)"); return; }
         bDoneThisFrame = true;
-        IDirect3DSurface9* bb = nullptr;
+        // Locals only: a reference the device's Get* handed out goes back when the pass ends (the device holds its own).
+        ComPtr<IDirect3DSurface9> bb;
         if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
         D3DSURFACE_DESC desc; bb->GetDesc(&desc);
-        if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) { bb->Release(); return; }   // the game's MSAA is on
+        if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) return;   // the game's MSAA is on
         if (const int r = Ensure(d, desc))
         {
             if (r == 2)
@@ -147,34 +151,33 @@ namespace SM
                 ReleaseAll();
                 DiagNote("SMAA: OFF - the shaders (vs_3_0 / ps_3_0) or the reference textures could not be created");
             }
-            bb->Release();
             return;
         }
-        if (FAILED(dev->StretchRect(bb, nullptr, sceneSurf, nullptr, D3DTEXF_NONE))) { bb->Release(); return; }
+        if (FAILED(dev->StretchRect(bb.Get(), nullptr, sceneSurf, nullptr, D3DTEXF_NONE))) return;
 
         // save the states that get changed
-        IDirect3DSurface9* oldRT = nullptr; dev->GetRenderTarget(0, &oldRT);
-        D3DVIEWPORT9 oldVP; dev->GetViewport(&oldVP);
-        IDirect3DPixelShader9* oldPS = nullptr; dev->GetPixelShader(&oldPS);
-        IDirect3DVertexShader9* oldVS = nullptr; dev->GetVertexShader(&oldVS);
-        IDirect3DVertexDeclaration9* oldDecl = nullptr; dev->GetVertexDeclaration(&oldDecl);
+        ComPtr<IDirect3DSurface9> oldRT; dev->GetRenderTarget(0, &oldRT);
+        D3DVIEWPORT9 oldVP = {}; dev->GetViewport(&oldVP);
+        ComPtr<IDirect3DPixelShader9> oldPS; dev->GetPixelShader(&oldPS);
+        ComPtr<IDirect3DVertexShader9> oldVS; dev->GetVertexShader(&oldVS);
+        ComPtr<IDirect3DVertexDeclaration9> oldDecl; dev->GetVertexDeclaration(&oldDecl);
         DWORD oldFVF = 0; dev->GetFVF(&oldFVF);
-        IDirect3DVertexBuffer9* oldVB = nullptr; UINT oldOff = 0, oldStride = 0; dev->GetStreamSource(0, &oldVB, &oldOff, &oldStride);
-        IDirect3DBaseTexture9* oldTex[5] = {};
+        ComPtr<IDirect3DVertexBuffer9> oldVB; UINT oldOff = 0, oldStride = 0; dev->GetStreamSource(0, &oldVB, &oldOff, &oldStride);
+        ComPtr<IDirect3DBaseTexture9> oldTex[5];
         static const D3DSAMPLERSTATETYPE kSS[] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
-        DWORD oldSS[5][std::size(kSS)];
+        DWORD oldSS[5][std::size(kSS)] = {};
         for (DWORD s = 0; s < 5; ++s)
         {
             dev->GetTexture(s, &oldTex[s]);
             for (size_t i = 0; i < std::size(kSS); ++i) dev->GetSamplerState(s, kSS[i], &oldSS[s][i]);
         }
-        float oldVC[4], oldPC[8];
+        float oldVC[4] = {}, oldPC[8] = {};
         dev->GetVertexShaderConstantF(0, oldVC, 1);
         dev->GetPixelShaderConstantF(0, oldPC, 2);
         static const D3DRENDERSTATETYPE kRS[] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SEPARATEALPHABLENDENABLE,
             D3DRS_CULLMODE, D3DRS_FOGENABLE, D3DRS_STENCILENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_COLORWRITEENABLE };
         static const DWORD kRSv[] = { FALSE, FALSE, FALSE, FALSE, FALSE, D3DCULL_NONE, FALSE, FALSE, FALSE, FALSE, 0xF };
-        DWORD oldRS[std::size(kRS)];
+        DWORD oldRS[std::size(kRS)] = {};
         for (size_t i = 0; i < std::size(kRS); ++i) { dev->GetRenderState(kRS[i], &oldRS[i]); dev->SetRenderState(kRS[i], kRSv[i]); }
 
         const float metrics[4] = { 1.0f / desc.Width, 1.0f / desc.Height, static_cast<float>(desc.Width), static_cast<float>(desc.Height) };
@@ -197,12 +200,12 @@ namespace SM
         Quad(1);
         // 3) neighbourhood blending into the back buffer, colour only (its alpha holds the HUD masks)
         Sampler(4, blendTex, true);
-        dev->SetRenderTarget(0, bb);   // also sets the full viewport
+        dev->SetRenderTarget(0, bb.Get());   // also sets the full viewport
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
         Quad(2);
 
         // Restore the render target first (it resets the viewport), then the rest.
-        if (oldRT) { dev->SetRenderTarget(0, oldRT); oldRT->Release(); }
+        if (oldRT) dev->SetRenderTarget(0, oldRT.Get());
         dev->SetViewport(&oldVP);
         for (size_t i = 0; i < std::size(kRS); ++i) dev->SetRenderState(kRS[i], oldRS[i]);
         dev->SetVertexShaderConstantF(0, oldVC, 1);
@@ -210,13 +213,12 @@ namespace SM
         for (DWORD s = 0; s < 5; ++s)
         {
             for (size_t i = 0; i < std::size(kSS); ++i) dev->SetSamplerState(s, kSS[i], oldSS[s][i]);
-            dev->SetTexture(s, oldTex[s]); if (oldTex[s]) oldTex[s]->Release();
+            dev->SetTexture(s, oldTex[s].Get());
         }
-        dev->SetStreamSource(0, oldVB, oldOff, oldStride); if (oldVB) oldVB->Release();   // DrawPrimitiveUP cleared stream 0
-        if (oldDecl) { dev->SetVertexDeclaration(oldDecl); oldDecl->Release(); } else dev->SetFVF(oldFVF);
-        dev->SetVertexShader(oldVS); if (oldVS) oldVS->Release();
-        dev->SetPixelShader(oldPS); if (oldPS) oldPS->Release();
-        bb->Release();
+        dev->SetStreamSource(0, oldVB.Get(), oldOff, oldStride);   // DrawPrimitiveUP cleared stream 0
+        if (oldDecl) dev->SetVertexDeclaration(oldDecl.Get()); else dev->SetFVF(oldFVF);
+        dev->SetVertexShader(oldVS.Get());
+        dev->SetPixelShader(oldPS.Get());
     }
 }
 

@@ -2,8 +2,9 @@ module;
 
 #include <stdafx.h>
 #include <d3d9.h>
-#include <mutex>
+#include <vector>
 #include <unordered_map>
+#include <wrl/client.h>
 
 export module DeviceEx;
 
@@ -39,7 +40,8 @@ import Windowed;
 //     changes after creation. Other devices and D3D objects in the process pass through unchanged.
 namespace DX
 {
-    enum { kCreateDevice = 16 };                                                     // IDirect3D9
+    using Microsoft::WRL::ComPtr;
+    enum { kCreateDevice = 16 };                                                    // IDirect3D9
     enum { kTestCooperativeLevel = 3, kPresent = 17, kCreateTexture = 23,
            kCreateVolumeTexture = 24, kCreateCubeTexture = 25, kCreateVertexBuffer = 26, kCreateIndexBuffer = 27 };   // IDirect3DDevice9
     enum { kGetLevel = 18, kLock = 19, kUnlock = 20 };                               // 2D / cube / volume texture
@@ -92,11 +94,13 @@ namespace DX
     void ReleaseChain() { if (scaleChain) { scaleChain->Release(); scaleChain = nullptr; } }
     bool ScaleChain()
     {
-        IDirect3DSwapChain9* game = nullptr;
         D3DPRESENT_PARAMETERS gp = {};
-        if (FAILED(pDevice->GetSwapChain(0, &game))) return false;
-        const bool ok = SUCCEEDED(game->GetPresentParameters(&gp));
-        game->Release();
+        bool ok;
+        {
+            ComPtr<IDirect3DSwapChain9> game;
+            if (FAILED(pDevice->GetSwapChain(0, &game))) return false;
+            ok = SUCCEEDED(game->GetPresentParameters(&gp));
+        }
         RECT client;
         if (!ok || !GetClientRect(gp.hDeviceWindow, &client) || client.right <= 0 || client.bottom <= 0) return false;
         const UINT w = UINT(client.right), h = UINT(client.bottom);
@@ -117,11 +121,12 @@ namespace DX
     bool PresentScaled(HRESULT& hr)
     {
         if (!ScaleChain()) return false;
-        IDirect3DSurface9 *src = nullptr, *dst = nullptr;
-        const bool ok = SUCCEEDED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &src)) && SUCCEEDED(scaleChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &dst)) &&
-                        SUCCEEDED(pDevice->StretchRect(src, nullptr, dst, nullptr, D3DTEXF_LINEAR));
-        if (src) src->Release();
-        if (dst) dst->Release();
+        bool ok;
+        {
+            ComPtr<IDirect3DSurface9> src, dst;
+            ok = SUCCEEDED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &src)) && SUCCEEDED(scaleChain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &dst)) &&
+                 SUCCEEDED(pDevice->StretchRect(src.Get(), nullptr, dst.Get(), nullptr, D3DTEXF_LINEAR));
+        }
         if (!ok) return false;
         hr = scaleChain->Present(nullptr, nullptr, nullptr, nullptr, 0);
         return true;
@@ -163,8 +168,14 @@ namespace DX
     }
 
     // ---- MANAGED emulation: DEFAULT texture + SYSTEMMEM twin ----
+    // The two maps share one slim reader / writer lock: every Lock, Unlock and GetSurfaceLevel only looks up (shared),
+    // only creating a twin, a new surface entry and a twin's end change them (exclusive).
+    // A lookup's twin is used after the lock is let go, as before: the hooks call into d3d9 (and back into these hooks),
+    // which must not happen under the lock. The texture the caller holds keeps its twin alive meanwhile.
     struct Twin;
-    std::mutex lock;
+    SRWLOCK lock = SRWLOCK_INIT;
+    struct ReadLock { ReadLock() { AcquireSRWLockShared(&lock); } ~ReadLock() { ReleaseSRWLockShared(&lock); } };
+    struct WriteLock { WriteLock() { AcquireSRWLockExclusive(&lock); } ~WriteLock() { ReleaseSRWLockExclusive(&lock); } };
     std::unordered_map<void*, Twin*> byReal;                                  // DEFAULT texture -> twin
     struct SurfRef { Twin* twin; UINT level; int face; };
     std::unordered_map<void*, SurfRef> bySurface;                             // twin surface / volume -> twin, level, face
@@ -178,6 +189,7 @@ namespace DX
         int kind;                        // 0 2D, 1 cube, 2 volume
         bool compressed;
         RECT rect[6][16] = {}; bool hasRect[6][16] = {}; bool readOnly[6][16] = {};
+        std::vector<void*> surfaces;     // its keys in bySurface (under the write lock): removed with it, no walk over every surface
         Twin(IDirect3DBaseTexture9* r, IDirect3DBaseTexture9* s, int k, bool c) : real(r), sys(s), kind(k), compressed(c) {}
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
         ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
@@ -186,9 +198,10 @@ namespace DX
             const LONG r = InterlockedDecrement(&refs);
             if (r) return r;
             {
-                std::lock_guard<std::mutex> g(lock);
+                WriteLock g;
                 byReal.erase(real);
-                for (auto it = bySurface.begin(); it != bySurface.end();) it = it->second.twin == this ? bySurface.erase(it) : std::next(it);
+                for (void* s : surfaces)
+                    if (auto it = bySurface.find(s); it != bySurface.end() && it->second.twin == this) bySurface.erase(it);
             }
             sys->Release();
             delete this;
@@ -203,12 +216,23 @@ namespace DX
         }
         void Upload(int face, UINT level);
     };
-    Twin* FindReal(void* real) { std::lock_guard<std::mutex> g(lock); auto it = byReal.find(real); return it == byReal.end() ? nullptr : it->second; }
+    Twin* FindReal(void* real) { ReadLock g; auto it = byReal.find(real); return it == byReal.end() ? nullptr : it->second; }
+    SurfRef FindSurface(void* s) { ReadLock g; auto it = bySurface.find(s); return it == bySurface.end() ? SurfRef{} : it->second; }
+    // a twin surface handed out by GetSurfaceLevel & co.: the same object every time, so mostly only looked up
+    void NoteSurface(void* s, Twin* w, UINT level, int face)
+    {
+        const SurfRef ref = FindSurface(s);
+        if (ref.twin == w && ref.level == level && ref.face == face) return;
+        WriteLock g;
+        SurfRef& e = bySurface[s];
+        if (e.twin != w) w->surfaces.push_back(s);
+        e = { w, level, face };
+    }
     bool Compressed(D3DFORMAT f) { return f == D3DFMT_DXT1 || f == D3DFMT_DXT2 || f == D3DFMT_DXT3 || f == D3DFMT_DXT4 || f == D3DFMT_DXT5; }
     void Attach(IDirect3DBaseTexture9* real, IDirect3DBaseTexture9* sys, int kind, D3DFORMAT f)
     {
         Twin* t = new Twin(real, sys, kind, Compressed(f));
-        { std::lock_guard<std::mutex> g(lock); byReal[real] = t; }
+        { WriteLock g; byReal[real] = t; }
         real->SetPrivateData(kTwinGuid, t, sizeof(IUnknown*), D3DSPD_IUNKNOWN);   // the texture holds the twin now
         t->Release();
     }
@@ -224,28 +248,26 @@ namespace DX
             pDevice->UpdateTexture(sys, real);
             return;
         }
-        IDirect3DSurface9 *src = nullptr, *dst = nullptr;
+        ComPtr<IDirect3DSurface9> src, dst;
         if (kind == 0)
         {
             static_cast<IDirect3DTexture9*>(sys)->GetSurfaceLevel(level, &src);   // SYSTEMMEM: not in byReal, passes through
-            shTexLevel.unsafe_stdcall<HRESULT>(real, level, &dst);
+            shTexLevel.unsafe_stdcall<HRESULT>(real, level, dst.GetAddressOf());
         }
         else
         {
             static_cast<IDirect3DCubeTexture9*>(sys)->GetCubeMapSurface(D3DCUBEMAP_FACES(face), level, &src);
-            shCubeLevel.unsafe_stdcall<HRESULT>(real, D3DCUBEMAP_FACES(face), level, &dst);
+            shCubeLevel.unsafe_stdcall<HRESULT>(real, D3DCUBEMAP_FACES(face), level, dst.GetAddressOf());
         }
         if (src && dst)
         {
             if (hasRect[face][level])
             {
                 const POINT p = { rect[face][level].left, rect[face][level].top };
-                pDevice->UpdateSurface(src, &rect[face][level], dst, &p);
+                pDevice->UpdateSurface(src.Get(), &rect[face][level], dst.Get(), &p);
             }
-            else pDevice->UpdateSurface(src, nullptr, dst, nullptr);
+            else pDevice->UpdateSurface(src.Get(), nullptr, dst.Get(), nullptr);
         }
-        if (src) src->Release();
-        if (dst) dst->Release();
     }
 
     HRESULT WINAPI TexLevelHook(IDirect3DTexture9* t, UINT l, IDirect3DSurface9** s) noexcept
@@ -253,7 +275,7 @@ namespace DX
         Twin* w = FindReal(t);
         if (!w) return shTexLevel.unsafe_stdcall<HRESULT>(t, l, s);
         const HRESULT hr = static_cast<IDirect3DTexture9*>(w->sys)->GetSurfaceLevel(l, s);
-        if (SUCCEEDED(hr) && *s) { std::lock_guard<std::mutex> g(lock); bySurface[*s] = { w, l, 0 }; }
+        if (SUCCEEDED(hr) && *s) NoteSurface(*s, w, l, 0);
         return hr;
     }
     HRESULT WINAPI TexLockHook(IDirect3DTexture9* t, UINT l, D3DLOCKED_RECT* lr, const RECT* r, DWORD f) noexcept
@@ -276,7 +298,7 @@ namespace DX
         Twin* w = FindReal(t);
         if (!w) return shCubeLevel.unsafe_stdcall<HRESULT>(t, face, l, s);
         const HRESULT hr = static_cast<IDirect3DCubeTexture9*>(w->sys)->GetCubeMapSurface(face, l, s);
-        if (SUCCEEDED(hr) && *s) { std::lock_guard<std::mutex> g(lock); bySurface[*s] = { w, l, int(face) }; }
+        if (SUCCEEDED(hr) && *s) NoteSurface(*s, w, l, int(face));
         return hr;
     }
     HRESULT WINAPI CubeLockHook(IDirect3DCubeTexture9* t, D3DCUBEMAP_FACES face, UINT l, D3DLOCKED_RECT* lr, const RECT* r, DWORD f) noexcept
@@ -299,7 +321,7 @@ namespace DX
         Twin* w = FindReal(t);
         if (!w) return shVolLevel.unsafe_stdcall<HRESULT>(t, l, v);
         const HRESULT hr = static_cast<IDirect3DVolumeTexture9*>(w->sys)->GetVolumeLevel(l, v);
-        if (SUCCEEDED(hr) && *v) { std::lock_guard<std::mutex> g(lock); bySurface[*v] = { w, l, 0 }; }
+        if (SUCCEEDED(hr) && *v) NoteSurface(*v, w, l, 0);
         return hr;
     }
     HRESULT WINAPI VolLockHook(IDirect3DVolumeTexture9* t, UINT l, D3DLOCKED_BOX* lb, const D3DBOX* b, DWORD f) noexcept
@@ -320,16 +342,14 @@ namespace DX
     HRESULT WINAPI SurfUnlockHook(IDirect3DSurface9* s) noexcept
     {
         const HRESULT hr = shSurfUnlock.unsafe_stdcall<HRESULT>(s);
-        SurfRef ref = {};
-        { std::lock_guard<std::mutex> g(lock); auto it = bySurface.find(s); if (it != bySurface.end()) ref = it->second; }
+        const SurfRef ref = FindSurface(s);
         if (ref.twin) { ref.twin->hasRect[ref.face][ref.level] = false; ref.twin->readOnly[ref.face][ref.level] = false; ref.twin->Upload(ref.face, ref.level); }
         return hr;
     }
     HRESULT WINAPI VolumeUnlockHook(IDirect3DVolume9* v) noexcept
     {
         const HRESULT hr = shVolumeUnlock.unsafe_stdcall<HRESULT>(v);
-        SurfRef ref = {};
-        { std::lock_guard<std::mutex> g(lock); auto it = bySurface.find(v); if (it != bySurface.end()) ref = it->second; }
+        const SurfRef ref = FindSurface(v);
         if (ref.twin) ref.twin->Upload(0, 0);
         return hr;
     }
@@ -345,12 +365,9 @@ namespace DX
             shTexLevel = safetyhook::create_inline(Method(t, kGetLevel), TexLevelHook);
             shTexLock = safetyhook::create_inline(Method(t, kLock), TexLockHook);
             shTexUnlock = safetyhook::create_inline(Method(t, kUnlock), TexUnlockHook);
-            IDirect3DSurface9* s = nullptr;   // the surface code: from a real surface of this texture
-            if (SUCCEEDED(shTexLevel.unsafe_stdcall<HRESULT>(t, 0u, &s)) && s)
-            {
-                shSurfUnlock = safetyhook::create_inline(Method(s, kSurfaceUnlock), SurfUnlockHook);
-                s->Release();
-            }
+            ComPtr<IDirect3DSurface9> s;   // the surface code: from a real surface of this texture
+            if (SUCCEEDED(shTexLevel.unsafe_stdcall<HRESULT>(t, 0u, s.GetAddressOf())) && s)
+                shSurfUnlock = safetyhook::create_inline(Method(s.Get(), kSurfaceUnlock), SurfUnlockHook);
         }
         else if (kind == 1)
         {
@@ -363,12 +380,9 @@ namespace DX
             shVolLevel = safetyhook::create_inline(Method(t, kGetLevel), VolLevelHook);
             shVolLock = safetyhook::create_inline(Method(t, kLock), VolLockHook);
             shVolUnlock = safetyhook::create_inline(Method(t, kUnlock), VolUnlockHook);
-            IDirect3DVolume9* v = nullptr;
-            if (SUCCEEDED(shVolLevel.unsafe_stdcall<HRESULT>(t, 0u, &v)) && v)
-            {
-                shVolumeUnlock = safetyhook::create_inline(Method(v, kVolumeUnlock), VolumeUnlockHook);
-                v->Release();
-            }
+            ComPtr<IDirect3DVolume9> v;
+            if (SUCCEEDED(shVolLevel.unsafe_stdcall<HRESULT>(t, 0u, v.GetAddressOf())) && v)
+                shVolumeUnlock = safetyhook::create_inline(Method(v.Get(), kVolumeUnlock), VolumeUnlockHook);
         }
     }
 
@@ -497,7 +511,9 @@ public:
             if (!m || !DX::SystemD3D9(m)) { DiagNote("D3D9Ex: off - another d3d9.dll is loaded (DXVK, RTX Remix or a proxy)"); return; }
             DX::fnCreate9Ex = reinterpret_cast<DX::Create9ExFn>(GetProcAddress(m, "Direct3DCreate9Ex"));
             auto call = hook::pattern("6A 20 C7 05 ? ? ? ? 01 00 00 00 E8");                                              // 0x5D24F7
-            if (!DX::fnCreate9Ex || call.size() != 1) { DiagNote("D3D9Ex: off - Direct3DCreate9Ex or the game's D3D init not found"); return; }
+            static const uint8_t kParams[] = { 0xBF, 0x70, 0xF8, 0x86, 0x00 };   // 0x5B9A68 mov edi, 0x86F870: the present parameters Adjust writes
+            if (!DX::fnCreate9Ex || call.size() != 1 || memcmp(reinterpret_cast<const void*>(0x5B9A68), kParams, sizeof(kParams)) != 0)
+            { DiagNote("D3D9Ex: off - Direct3DCreate9Ex or the game's D3D init not found"); return; }
             injector::MakeCALL(call.get_first(12), DX::Create9, true);                                                    // 0x5D2503
             // right before the game's reset (0x5D1C97): the present parameters it passes to Reset
             WFP::onBeforeReset() += []()

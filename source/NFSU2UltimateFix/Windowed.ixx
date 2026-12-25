@@ -2,6 +2,7 @@ module;
 
 #include <stdafx.h>
 #include <d3d9.h>
+#include <wrl/client.h>
 
 export module Windowed;
 
@@ -57,18 +58,19 @@ namespace WM
         if (!device || !WindowedModeWrapper::GameHWND) return;
         RECT client;
         if (!GetClientRect(WindowedModeWrapper::GameHWND, &client) || client.right <= 0 || client.bottom <= 0) return;
-        IDirect3DSwapChain9* chain = nullptr;
-        if (FAILED(device->GetSwapChain(0, &chain))) return;
         D3DPRESENT_PARAMETERS pp = {};
-        IDirect3DSurface9* bb = nullptr;
-        const bool ok = SUCCEEDED(chain->GetPresentParameters(&pp)) && pp.SwapEffect == D3DSWAPEFFECT_COPY &&
-                        SUCCEEDED(chain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb));
-        chain->Release();
+        Microsoft::WRL::ComPtr<IDirect3DSurface9> bb;
+        bool ok;
+        {
+            Microsoft::WRL::ComPtr<IDirect3DSwapChain9> chain;
+            if (FAILED(device->GetSwapChain(0, &chain))) return;
+            ok = SUCCEEDED(chain->GetPresentParameters(&pp)) && pp.SwapEffect == D3DSWAPEFFECT_COPY &&
+                 SUCCEEDED(chain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb));
+        }
         static bool logged = false;   // log the shrink result once
         if (!ok)
         {
             if (!logged) { logged = true; DiagNote("Windowed: render scale - swap effect %u (MSAA?): D3D's own unfiltered shrink", unsigned(pp.SwapEffect)); }
-            if (bb) bb->Release();
             return;
         }                     // MSAA: DISCARD, no source rectangle, so D3D's own shrink
         const UINT w = UINT(client.right), h = UINT(client.bottom);
@@ -78,8 +80,8 @@ namespace WM
             if (shrinkRT && (FAILED(shrinkRT->GetDesc(&d)) || d.Width != w || d.Height != h)) ReleaseShrink();
             if (!shrinkRT) device->CreateRenderTarget(w, h, pp.BackBufferFormat, D3DMULTISAMPLE_NONE, 0, FALSE, &shrinkRT, nullptr);
             shrinkRect = { 0, 0, LONG(w), LONG(h) };
-            const HRESULT a = shrinkRT ? device->StretchRect(bb, nullptr, shrinkRT, nullptr, D3DTEXF_LINEAR) : E_FAIL;
-            const HRESULT b = SUCCEEDED(a) ? device->StretchRect(shrinkRT, nullptr, bb, &shrinkRect, D3DTEXF_POINT) : E_FAIL;
+            const HRESULT a = shrinkRT ? device->StretchRect(bb.Get(), nullptr, shrinkRT, nullptr, D3DTEXF_LINEAR) : E_FAIL;
+            const HRESULT b = SUCCEEDED(a) ? device->StretchRect(shrinkRT, nullptr, bb.Get(), &shrinkRect, D3DTEXF_POINT) : E_FAIL;
             if (SUCCEEDED(b)) *reinterpret_cast<const RECT**>(esp + 4) = &shrinkRect;     // Present(pSourceRect, ...)
             if (!logged)
             {
@@ -88,7 +90,6 @@ namespace WM
                          w, h, SUCCEEDED(b) ? "on" : "FAILED", a, b);
             }
         }
-        bb->Release();
     }
     int nMonitorAtStart = 0, nMonitorRunning = 0;
 
@@ -204,7 +205,7 @@ public:
         WFP::onInitEvent() += []()
         {
             CIniReader iniReader(WSF_INI);
-            int32_t nWindowedMode = iniReader.ReadInteger("DISPLAY", "WindowedMode", 0);
+            int32_t nWindowedMode = iniReader.ReadInteger("DISPLAY", "WindowedMode", 4);
             WM::nModeAtStart = WM::nModeRunning = nWindowedMode;
             WM::nMonitorAtStart = WM::nMonitorRunning = iniReader.ReadInteger("DISPLAY", "Monitor", 0);
 
@@ -282,80 +283,60 @@ public:
 
                 if (hooks.empty())
                 {
-                    static auto IsCallerFromModule = [](HMODULE hModule) -> bool
-                    {
-                        for (const auto& entry : std::stacktrace::current(1, 4))
-                        {
-                            HMODULE hCaller = NULL;
-                            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                (LPCSTR)entry.native_handle(), &hCaller) && hCaller == hModule)
-                                return true;
-                        }
-                        return false;
-                    };
-
+                    // Inline-hook fallback: calls from the game go to the wrapper (HookRoute, ComVars).
                     static SafetyHookInline shCreateWindowExA = {};
                     shCreateWindowExA = safetyhook::create_inline(CreateWindowExA, static_cast<decltype(&CreateWindowExA)>([](DWORD dw, LPCSTR cls, LPCSTR name, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) -> HWND
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::CreateWindowExA_Hook(dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
-                        return shCreateWindowExA.stdcall<HWND>(dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
+                        return HookRoute<HWND>(WindowedModeWrapper::CreateWindowExA_Hook, shCreateWindowExA, dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
                     }));
 
                     static SafetyHookInline shCreateWindowExW = {};
                     shCreateWindowExW = safetyhook::create_inline(CreateWindowExW, static_cast<decltype(&CreateWindowExW)>([](DWORD dw, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) -> HWND
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::CreateWindowExW_Hook(dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
-                        return shCreateWindowExW.stdcall<HWND>(dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
+                        return HookRoute<HWND>(WindowedModeWrapper::CreateWindowExW_Hook, shCreateWindowExW, dw, cls, name, style, x, y, w, h, parent, menu, inst, param);
                     }));
 
                     static SafetyHookInline shSetWindowLongA = {};
                     shSetWindowLongA = safetyhook::create_inline(SetWindowLongA, static_cast<decltype(&SetWindowLongA)>([](HWND hWnd, int idx, LONG val) -> LONG
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::SetWindowLongA_Hook(hWnd, idx, val);
-                        return shSetWindowLongA.stdcall<LONG>(hWnd, idx, val);
+                        return HookRoute<LONG>(WindowedModeWrapper::SetWindowLongA_Hook, shSetWindowLongA, hWnd, idx, val);
                     }));
 
                     static SafetyHookInline shSetWindowLongW = {};
                     shSetWindowLongW = safetyhook::create_inline(SetWindowLongW, static_cast<decltype(&SetWindowLongW)>([](HWND hWnd, int idx, LONG val) -> LONG
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::SetWindowLongW_Hook(hWnd, idx, val);
-                        return shSetWindowLongW.stdcall<LONG>(hWnd, idx, val);
+                        return HookRoute<LONG>(WindowedModeWrapper::SetWindowLongW_Hook, shSetWindowLongW, hWnd, idx, val);
                     }));
 
                     static SafetyHookInline shAdjustWindowRect = {};
                     shAdjustWindowRect = safetyhook::create_inline(AdjustWindowRect, static_cast<decltype(&AdjustWindowRect)>([](LPRECT rect, DWORD style, BOOL menu) -> BOOL
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::AdjustWindowRect_Hook(rect, style, menu);
-                        return shAdjustWindowRect.stdcall<BOOL>(rect, style, menu);
+                        return HookRoute<BOOL>(WindowedModeWrapper::AdjustWindowRect_Hook, shAdjustWindowRect, rect, style, menu);
                     }));
 
                     static SafetyHookInline shAdjustWindowRectEx = {};
                     shAdjustWindowRectEx = safetyhook::create_inline(AdjustWindowRectEx, static_cast<decltype(&AdjustWindowRectEx)>([](LPRECT rect, DWORD style, BOOL menu, DWORD exstyle) -> BOOL
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::AdjustWindowRectEx_Hook(rect, style, menu, exstyle);
-                        return shAdjustWindowRectEx.stdcall<BOOL>(rect, style, menu, exstyle);
+                        return HookRoute<BOOL>(WindowedModeWrapper::AdjustWindowRectEx_Hook, shAdjustWindowRectEx, rect, style, menu, exstyle);
                     }));
 
                     static SafetyHookInline shSetWindowPos = {};
                     shSetWindowPos = safetyhook::create_inline(SetWindowPos, static_cast<decltype(&SetWindowPos)>([](HWND hWnd, HWND insert, int x, int y, int cx, int cy, UINT flags) -> BOOL
                     {
-                        if (IsCallerFromModule(GetModuleHandleA(NULL)))
-                            return WindowedModeWrapper::SetWindowPos_Hook(hWnd, insert, x, y, cx, cy, flags);
-                        return shSetWindowPos.stdcall<BOOL>(hWnd, insert, x, y, cx, cy, flags);
+                        return HookRoute<BOOL>(WindowedModeWrapper::SetWindowPos_Hook, shSetWindowPos, hWnd, insert, x, y, cx, cy, flags);
                     }));
                 }
 
                 auto pattern = hook::pattern("B9 ? ? ? ? E8 ? ? ? ? 84 C0 75 ? A1 ? ? ? ? 85 C0 74 ? 6A");
-                static auto ShowCursorHook = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
+                PatternCheck cursor("Windowed cursor");
+                cursor.Need(pattern, "ShowCursor site");
+                if (cursor.Report())
                 {
-                    WindowedModeWrapper::ShowCursor_Hook(FALSE);
-                });
+                    static auto ShowCursorHook = safetyhook::create_mid(pattern.get_first(), [](SafetyHookContext& regs)
+                    {
+                        WindowedModeWrapper::ShowCursor_Hook(FALSE);
+                    });
+                }
             }
         };
     }

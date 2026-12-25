@@ -20,13 +20,11 @@ namespace FullScreenQuad
 {
     const float kNoHalfTexel = 0.0f;   // in place of the -0.5 the three divide by the target size (0 / size = no offset)
 
-    bool Bytes(uintptr_t at, std::initializer_list<uint8_t> b) { return std::equal(b.begin(), b.end(), reinterpret_cast<const uint8_t*>(at)); }
-
     // right before the vertex array is handed to DrawPrimitiveUP: x half a pixel left, y half a pixel up
     template <int Vertices, int Stride>
     void Shift(SafetyHookContext& ctx)
     {
-        auto* device = *reinterpret_cast<IDirect3DDevice9**>(0x870974);
+        IDirect3DDevice9* device = Direct3DDevice;
         IDirect3DSurface9* rt = nullptr;
         if (FAILED(device->GetRenderTarget(0, &rt)) || !rt) return;
         D3DSURFACE_DESC desc = {};

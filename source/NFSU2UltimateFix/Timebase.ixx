@@ -327,7 +327,6 @@ namespace TB
 
     // per-frame constants -> amount for the real frame time (reference: 60 fps; the screen fades push seconds)
     // ---------------------------------------------------------------- part 10: more per-frame laws
-    float* pRealTimeElapsed = nullptr;   // [0x865198]
     float wheelStep = 0.0f;              // garage wheel spin per draw (replaces the 0.5 constant at 0x6311B3)
     float dynoFrames = 0.0f;             // dyno camera: RealTimeElapsed x 60 (replaces the integer RealTimeFramesElapsed)
     float fengAcc = 0.0f;                // FEng clock: the fraction of a 1/1200 s tick carried over
@@ -354,9 +353,9 @@ namespace TB
     // the fraction kept (the pushed ms was ftol(RealTimeElapsed x 1200), the rest lost every frame)
     void __fastcall FEngUpdateHook(void* feng, void*, long ms, unsigned flag)
     {
-        if (pRealTimeElapsed)
+        if (Game::pRealTimeElapsed)
         {
-            fengAcc += std::max(*pRealTimeElapsed, 0.0f) * 1200.0f;
+            fengAcc += std::max(*Game::pRealTimeElapsed, 0.0f) * 1200.0f;
             ms = static_cast<long>(fengAcc);
             fengAcc -= static_cast<float>(ms);
             if (fengAcc > 1.0f) fengAcc = 0.0f;
@@ -715,7 +714,7 @@ namespace TB
             // Input.ixx keeps the front-end events out of the recording. The dyno (RaceMode 0x89E7B0 == 8) records too
             // (setup 0x57AAD0 only skips modes 0 and 7), but its tuning screens read their menu input inside the world
             // step and there is no replay of it to protect.
-            bRecordingStepInput = ReplayRecording() && *reinterpret_cast<const int*>(0x89E7B0) != 8;
+            bRecordingStepInput = ReplayRecording() && *Game::pRaceMode != 8;
             reinterpret_cast<void(__cdecl*)()>(fnGenerateJoyEvents)();
             bRecordingStepInput = false;
         }
@@ -1109,7 +1108,7 @@ namespace TB
     SafetyHookInline shSetCamera = {};
     void __fastcall SetCameraHook(void* cam, void*, const void* matrix, float dt)
     {
-        if (stepped && camFrame > 0.0f && dt == *reinterpret_cast<const float*>(0x865198)) dt = camFrame;   // RealTimeElapsed
+        if (stepped && camFrame > 0.0f && dt == *Game::pRealTimeElapsed) dt = camFrame;   // RealTimeElapsed
         shSetCamera.unsafe_thiscall(cam, matrix, dt);
     }
 
@@ -1144,7 +1143,10 @@ namespace TB
     // (3.3x the tyre smoke at 200 Hz). So each emitter (car, effect, wheel) lets only 60 calls per second of world time
     // through, at full strength, as at 60 fps. One-shot callers and the bottom-out sparks (one event per impact) are not thinned.
     struct EffectSlot { uintptr_t car; int effect; int pos; float acc; };
-    EffectSlot effectSlots[64] = {};
+    // Room for every emitter of a full race (cars x wheels x effects). An evicted emitter's next call would go through
+    // unthinned, so with too few slots the round robin stops thinning.
+    constexpr unsigned kEffectSlots = 256;
+    EffectSlot effectSlots[kEffectSlots] = {};
     unsigned effectNext = 0;
     uintptr_t __fastcall TriggerEffectHook(uintptr_t car, void* edx, int effect, float strength, int pos, int a4)
     {
@@ -1159,7 +1161,7 @@ namespace TB
                 if (e.car == car && e.effect == effect && e.pos == pos) { s = &e; break; }
             if (!s)                                                    // new emitter: its first call goes through
             {
-                s = &effectSlots[effectNext++ % 64];
+                s = &effectSlots[effectNext++ % kEffectSlots];
                 *s = { car, effect, pos, 1.0f };
             }
             s->acc = std::min(1.0f, s->acc + std::max(0.0f, At<float>(pWorldTimeElapsed) * 60.0f));
@@ -1178,9 +1180,7 @@ namespace TB
         // the 15 ms gate compares the 32-bit 10 MHz ticker (0x43BDF0) with the stamp as a signed difference: after more
         // than 214.7 s without a run (minimised / covered) it looks negative and the sound stays frozen for another 214.7 s;
         // the stamp is moved to half that distance (the game reads the clock again a few ticks later)
-        uint32_t& gate = *reinterpret_cast<uint32_t*>(sound + 0xA4);
-        const uint32_t now = reinterpret_cast<uint32_t(__cdecl*)()>(0x43BDF0)();
-        if (static_cast<int32_t>(now - gate) < 0) gate = now - 0x40000000;
+        TickerUnwrap(*reinterpret_cast<uint32_t*>(sound + 0xA4));
         const uint32_t stamp = *reinterpret_cast<const uint32_t*>(sound + 0xA4);
         reinterpret_cast<void(__fastcall*)(uint8_t*, void*, float)>(fnEAXSoundUpdate)(sound, nullptr, audioAcc);
         if (*reinterpret_cast<const uint32_t*>(sound + 0xA4) != stamp) audioAcc = 0.0f;   // it really ran: start again
@@ -1197,69 +1197,89 @@ public:
         {
             using namespace TB;
             CIniReader iniReader(WSF_INI);
-            nFPSLimit = iniReader.ReadInteger("DISPLAY", "FPSLimit", -1);
-            bSmoothPacing = iniReader.ReadInteger("DISPLAY", "FramePacing", 0) != 0;
+            nFPSLimit = iniReader.ReadInteger("DISPLAY", "FPSLimit", -3);
+            bSmoothPacing = iniReader.ReadInteger("DISPLAY", "FramePacing", 1) != 0;
             bFixedStep = iniReader.ReadInteger("HIGHFPS", "FixedStep", 1) != 0;
             bSmoothNisCamera = iniReader.ReadInteger("HIGHFPS", "SmoothCutsceneCamera", 1) != 0;
             bHighFPSAudio = iniReader.ReadInteger("HIGHFPS", "HighFPSAudioFix", 1) != 0;
             bHighFPSRain = iniReader.ReadInteger("HIGHFPS", "HighFPSRainFix", 1) != 0;
             bLightTrailFix = iniReader.ReadInteger("HIGHFPS", "LightTrailFix", 1) != 0;
             bHighFPSFixes = iniReader.ReadInteger("HIGHFPS", "HighFPSFixes", 1) != 0;
-            nLightTrailBlend = iniReader.ReadInteger("GRAPHICS", "LightTrailBlend", 0);
+            nLightTrailBlend = iniReader.ReadInteger("GRAPHICS", "LightTrailBlend", 1);
             bUncappedLoading = iniReader.ReadInteger("DISPLAY", "UncappedLoading", 1) != 0;
             bFrameStats = iniReader.ReadInteger("DIAGNOSTICS", "FrameStats", 0) != 0;
             {
-                auto st = hook::pattern("DB 44 24 1C D8 0D ? ? ? ? D8 1D ? ? ? ? DF E0 F6 C4 41 75 0D 83 3D ? ? ? ? 03");   // 0x50B4A8
-                if (st.size() == 1) pGameFlowState = *st.get_first<int*>(0x19);                                             // 0x8654A4
+                pGameFlowState = Game::pGameFlowState;                                                                     // 0x8654A4
                 pRc = GameFlowManager::pRaceCoordinator;
                 if (!pGameFlowState) bUncappedLoading = false;
             }
             QueryPerformanceFrequency(&freq);
 
             // every site first: another EXE leaves Timebase off and says so once, instead of crashing
+            // Each site's match is kept and used below, so no site is scanned twice. No patch below touches another
+            // site's bytes before that site is used, so a second scan found the same address.
+            static const struct { const char* what; const char* pat; uint8_t* const* known = nullptr; } kSites[] = {
+                { "frame limit", "D9 05 ? ? ? ? B9 64 00 00 00 D8 64" },
+                { "frame limit reset", "D9 05 ? ? ? ? D8 74 ? ? D9 1D ? ? ? ? C3" },
+                { "Delta call", "E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? B9 ? ? ? ? 8B F8" },
+                { "Present call", "FF 51 44 3D 68 08 76 88 75 ? A1" },
+                { "screen fades", "68 89 88 08 3D" },
+                { "streak decay", "68 AA 5A 78 FF" },
+                { "road wetness", "D8 0D ? ? ? ? EB 06 D8 0D ? ? ? ? D8 ? ? ? ? 00" },
+                { "main loop", "8B 0D ? ? ? ? E8 ? ? ? ? 51 B9 ? ? ? ? D9 1C 24 E8 ? ? ? ? D9 54 24 14 D9 1D ? ? ? ? 89 1D ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 8B 44 24 14 8B 0D ? ? ? ? 50 E8 ? ? ? ? 8B 0D ? ? ? ? 88 5C 24 0C E8 ? ? ? ? EB" },
+                { "AdvanceWorldTime call", "E8 ? ? ? ? 38 5C 24 0C 75 0A" },
+                { "NIS chase call", "E8 ? ? ? ? D9 44 24 14 88 9E 94 00 00 00" },
+                { "camera movers call", "E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 0B" },
+                { "EAXSound::Update call", "8B 0D ? ? ? ? 3B CB 74 0B A1 ? ? ? ? 50 E8" },
+                { "rain gate", "D9 44 24 04 D9 E1 D8 1D ? ? ? ? DF E0 F6 C4 41 ? ? ? ? ? ? 8B 8E EC 01 00 00 51 8B CE E8" },
+                { "rain simulation call", "8B CE C7 86 D4 50 00 00 00 00 80 3F E8" },
+                { "trail pass flares", "53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 53 56 E8 ? ? ? ? 8B 0D" },
+                { "flare vertex colour", "D9 E0 89 B4 24 E0 01 00 00 D9 94 24 10 02 00 00 89 B4 24 E4 01 00 00" },
+                { "trail composite", "6A FF 6A 02 6A 02 6A 01 8D 44 24 10 50 68 ? ? ? ? 6A 01 51 E8" },
+                { "car neon", "8B 86 14 2C 00 00 51 8D 96 18 2C 00 00 52 50 57 53 55 8B CE E8" },
+                { "overbright bloom factor", "DB 05 ? ? ? ? 39 35 ? ? ? ? 74 08 DD D8 D9 05 ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? 8B 11 8B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 56 68 C1 00 00 00" },
+                { "replay begin frame", "8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C" },
+                { "replay add data", "56 8B F1 8B 46 04 85 C0 74 4A 8B 44 24 10 8B 4C 24 0C 8B 54 24 08" },
+                { "world loop counter", "A1 ? ? ? ? 40 89 46 7C D9 05" },
+                { "replay snapshot", "56 8B 74 24 08 57 8D 46 08 8B F9 68 ? ? ? ? 50 89 B7 A0 00 00 00 E8" },
+                { "replay playback wait", "8B 08 83 C4 04 85 C9 0F 84 ? ? ? ? 8B 48 18 85 C9 0F 85" },
+                { "FEng clock", "D9 05 ? ? ? ? 50 D8 0D ? ? ? ? E8 ? ? ? ? 8B 4F 08 50 E8", &Game::pFEngClockSite },   // found once already (ResolveGameData)
+                { "real-time frame counter", "DD D8 75 05 B8 01 00 00 00 D9 05" },
+                { "dyno camera", "8B 4E 34 89 4E 2C DB 05 ? ? ? ? D8 0D ? ? ? ? D9 C0" },
+                { "garage wheel spin", "85 C0 75 31 D9 05 ? ? ? ? D8 05 ? ? ? ? D9 15" },
+                { "car effects", "51 8B 81 54 05 00 00 85 C0 89 44 24 00 0F 84" },
+                { "car terrain effects", "55 8B EC 83 E4 F0 83 EC 74 D9 05 ? ? ? ? 53 56 8B F1 D8 9E AC 09 00 00" },
+                { "orbit camera zoom", "81 7E 58 00 00 80 3F 74 09 D9 46 58 D8 4E 48 D9 5E 48 D9 46 48" },
+                { "orbit camera yaw", "66 8B 4E 3C 66 01 4E 32 8B 46 68" },
+                { "orbit camera pitch", "66 8B 46 38 66 01 46 30 8B 0D" },
+            };
+            uint8_t* siteAt[std::size(kSites)] = {};
+            auto site = [&](const char* what, ptrdiff_t offset = 0) -> uint8_t*   // a checked site's first match (+ offset)
             {
-                static const struct { const char* what; const char* pat; } kSites[] = {
-                    { "frame limit", "D9 05 ? ? ? ? B9 64 00 00 00 D8 64" },
-                    { "frame limit reset", "D9 05 ? ? ? ? D8 74 ? ? D9 1D ? ? ? ? C3" },
-                    { "Delta call", "E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? B9 ? ? ? ? 8B F8" },
-                    { "Present call", "FF 51 44 3D 68 08 76 88" },
-                    { "screen fades", "68 89 88 08 3D" },
-                    { "streak decay", "68 AA 5A 78 FF" },
-                    { "road wetness", "D8 0D ? ? ? ? EB 06 D8 0D ? ? ? ? D8 ? ? ? ? 00" },
-                    { "nitro blur", "D9 05 ? ? ? ? D8 05 ? ? ? ? EB 0C D9 05 ? ? ? ? D8 25 ? ? ? ? D9 1D" },
-                    { "main loop", "8B 0D ? ? ? ? E8 ? ? ? ? 51 B9 ? ? ? ? D9 1C 24 E8 ? ? ? ? D9 54 24 14 D9 1D ? ? ? ? 89 1D ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 8B 44 24 14 8B 0D ? ? ? ? 50 E8 ? ? ? ? 8B 0D ? ? ? ? 88 5C 24 0C E8 ? ? ? ? EB" },
-                    { "player", "8B 0D ? ? ? ? 0F B6 71 21" },
-                    { "AdvanceWorldTime call", "E8 ? ? ? ? 38 5C 24 0C 75 0A" },
-                    { "NIS chase call", "E8 ? ? ? ? D9 44 24 14 88 9E 94 00 00 00" },
-                    { "camera movers call", "E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 0B" },
-                    { "EAXSound::Update call", "8B 0D ? ? ? ? 3B CB 74 0B A1 ? ? ? ? 50 E8" },
-                    { "rain gate", "D9 44 24 04 D9 E1 D8 1D ? ? ? ? DF E0 F6 C4 41 ? ? ? ? ? ? 8B 8E EC 01 00 00 51 8B CE E8" },
-                    { "rain simulation call", "8B CE C7 86 D4 50 00 00 00 00 80 3F E8" },
-                    { "trail pass flares", "53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 53 56 E8 ? ? ? ? 8B 0D" },
-                    { "flare vertex colour", "D9 E0 89 B4 24 E0 01 00 00 D9 94 24 10 02 00 00 89 B4 24 E4 01 00 00" },
-                    { "trail composite", "6A FF 6A 02 6A 02 6A 01 8D 44 24 10 50 68 ? ? ? ? 6A 01 51 E8" },
-                    { "car neon", "8B 86 14 2C 00 00 51 8D 96 18 2C 00 00 52 50 57 53 55 8B CE E8" },
-                    { "overbright bloom factor", "DB 05 ? ? ? ? 39 35 ? ? ? ? 74 08 DD D8 D9 05 ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? 8B 11 8B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 56 68 C1 00 00 00" },
-                    { "replay begin frame", "8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C" },
-                    { "replay add data", "56 8B F1 8B 46 04 85 C0 74 4A 8B 44 24 10 8B 4C 24 0C 8B 54 24 08" },
-                    { "world loop counter", "A1 ? ? ? ? 40 89 46 7C D9 05" },
-                    { "replay snapshot", "56 8B 74 24 08 57 8D 46 08 8B F9 68 ? ? ? ? 50 89 B7 A0 00 00 00 E8" },
-                    { "replay playback wait", "8B 08 83 C4 04 85 C9 0F 84 ? ? ? ? 8B 48 18 85 C9 0F 85" },
-                    { "FEng clock", "D9 05 ? ? ? ? 50 D8 0D ? ? ? ? E8 ? ? ? ? 8B 4F 08 50 E8" },
-                    { "real-time frame counter", "DD D8 75 05 B8 01 00 00 00 D9 05" },
-                    { "dyno camera", "8B 4E 34 89 4E 2C DB 05 ? ? ? ? D8 0D ? ? ? ? D9 C0" },
-                    { "garage wheel spin", "85 C0 75 31 D9 05 ? ? ? ? D8 05 ? ? ? ? D9 15" },
-                    { "car effects", "51 8B 81 54 05 00 00 85 C0 89 44 24 00 0F 84" },
-                    { "car terrain effects", "55 8B EC 83 E4 F0 83 EC 74 D9 05 ? ? ? ? 53 56 8B F1 D8 9E AC 09 00 00" },
-                    { "orbit camera zoom", "81 7E 58 00 00 80 3F 74 09 D9 46 58 D8 4E 48 D9 5E 48 D9 46 48" },
-                    { "orbit camera yaw", "66 8B 4E 3C 66 01 4E 32 8B 46 68" },
-                    { "orbit camera pitch", "66 8B 46 38 66 01 46 30 8B 0D" },
-                };
-                std::string missing;
-                for (const auto& site : kSites)
-                    if (hook::pattern(site.pat).empty()) missing += std::string("\n- ") + site.what;
-                if (!missing.empty())
+                for (size_t i = 0; i < std::size(kSites); ++i)
+                    if (!strcmp(kSites[i].what, what)) return siteAt[i] ? siteAt[i] + offset : nullptr;
+                return nullptr;
+            };
+            // matches twice on v1.2 (0x5CC4C5, 0x726517); the first one is used, so only its presence is checked
+            auto nitroBlur = hook::pattern("D9 05 ? ? ? ? D8 05 ? ? ? ? EB 0C D9 05 ? ? ? ? D8 25 ? ? ? ? D9 1D");
+            {
+                PatternCheck chk("Timebase");
+                for (size_t i = 0; i < std::size(kSites); ++i)
                 {
+                    if (kSites[i].known && *kSites[i].known) { siteAt[i] = *kSites[i].known; continue; }
+                    auto p = hook::pattern(kSites[i].pat);
+                    if (chk.Need(p, kSites[i].what)) siteAt[i] = p.get(0).get<uint8_t>();
+                }
+                if (nitroBlur.empty()) chk.Miss("nitro blur");
+                // the frame limit reset's value is the operand of the mov after the function's padding (0x576CD0: mov eax, [0x7FB710])
+                if (uint8_t* reset = site("frame limit reset"))
+                    chk.Bytes(reset + 0x11, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xA1 }, "frame limit reset value");
+                if (!Game::pPlayers) chk.Miss("player list");
+                if (!Game::pRaceMode) chk.Miss("race mode");
+                if (!Game::pRealTimeElapsed) chk.Miss("RealTimeElapsed");
+                if (!chk.Ok())
+                {
+                    const std::string missing = chk.List("\n- ");
                     DiagNote("Timebase: OFF - this SPEED2.EXE is not v1.2 US, not found:%s", missing.c_str());
                     MessageBoxA(nullptr, ("This SPEED2.EXE is not the one the time base was made for (v1.2 US). Not found:" + missing +
                         "\n\nThe time base (frame limiter, pacing, fixed step, high-fps fixes) stays off; the game runs as without it.").c_str(),
@@ -1271,18 +1291,18 @@ public:
             // ---- frame limiter: the call of Delta (0x5812ED) ----
             hTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
             if (!hTimer) hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-            pLimitMinimumVideoTimeElapsed = *hook::pattern("D9 05 ? ? ? ? B9 64 00 00 00 D8 64").count(1).get(0).get<uint32_t>(2);   // 0x865558
-            pLimitReset = *hook::pattern("D9 05 ? ? ? ? D8 74 ? ? D9 1D ? ? ? ? C3").count(1).get(0).get<uint32_t>(33);           // 0x7FB710
+            pLimitMinimumVideoTimeElapsed = *reinterpret_cast<uint32_t*>(site("frame limit", 2));   // 0x865558
+            pLimitReset = *reinterpret_cast<uint32_t*>(site("frame limit reset", 33));   // 0x7FB710
             injector::WriteMemory(pLimitMinimumVideoTimeElapsed, 0.0f, true);
             injector::WriteMemory(pLimitReset, 0.0f, true);
-            auto pattern = hook::pattern("E8 ? ? ? ? 83 C4 ? E8 ? ? ? ? B9 ? ? ? ? 8B F8");                                          // 0x5812ED
-            fnDelta = injector::GetBranchDestination(pattern.get_first()).as_int();
+            uint8_t* deltaCall = site("Delta call");   // 0x5812ED
+            fnDelta = injector::GetBranchDestination(deltaCall).as_int();
             pRealLoopCounter = *reinterpret_cast<uint32_t*>(fnDelta + 1);                                                       // 0x86514C
-            injector::MakeCALL(pattern.get_first(), DeltaHook, true);
+            injector::MakeCALL(deltaCall, DeltaHook, true);
 
             // smooth pacing: wait right before Present (call [ecx+0x44] at 0x5D2BC6), just in time
             // both Present sites read once, before either is hooked (a hook changes the bytes the pattern looks for)
-            uint8_t* presentCall = hook::get_pattern<uint8_t>("FF 51 44 3D 68 08 76 88 75 ? A1");                                // 0x5D2BC6
+            uint8_t* presentCall = site("Present call");   // 0x5D2BC6
             static auto PresentHook = safetyhook::create_mid(presentCall, [](SafetyHookContext& regs)
             {
                 RenderScalePresent(regs.esp);   // first: the GPU shrinks while the loop waits
@@ -1312,20 +1332,20 @@ public:
                 {
                     SYSTEMTIME st; GetLocalTime(&st);
                     fprintf(fp, "\n--- %04d-%02d-%02d %02d:%02d:%02d  FPSLimit %d, FramePacing %d, WindowedMode %d (read at start; the refresh rate and V-Sync are read at the first line)\n",
-                            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, nFPSLimit, bSmoothPacing ? 1 : 0, iniReader.ReadInteger("DISPLAY", "WindowedMode", 0));
+                            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, nFPSLimit, bSmoothPacing ? 1 : 0, iniReader.ReadInteger("DISPLAY", "WindowedMode", 4));
                     fclose(fp);
                 }
             }
 
             // ---- per-frame constants (written every frame by DeltaHook) ----
-            auto ptr = hook::get_pattern<uint8_t>("68 89 88 08 3D");                                                                // 0x5DBEA9 screen fades
+            auto ptr = site("screen fades");   // 0x5DBEA9 screen fades
             pScreenFxStep = WritableFloat(reinterpret_cast<uintptr_t>(ptr + 1));
-            ptr = hook::get_pattern<uint8_t>("68 AA 5A 78 FF");                                                                // 0x5CBB57 streak decay
+            ptr = site("streak decay");   // 0x5CBB57 streak decay
             pStreakDecay = reinterpret_cast<uint32_t*>(WritableFloat(reinterpret_cast<uintptr_t>(ptr + 1)));
-            ptr = hook::get_pattern<uint8_t>("D8 0D ? ? ? ? EB 06 D8 0D ? ? ? ? D8 ? ? ? ? 00");                                // 0x61F2CC wetness
+            ptr = site("road wetness");   // 0x61F2CC wetness
             pWetRise = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 2));
             pWetDry = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 10));
-            ptr = hook::get_pattern<uint8_t>("D9 05 ? ? ? ? D8 05 ? ? ? ? EB 0C D9 05 ? ? ? ? D8 25 ? ? ? ? D9 1D");           // 0x5CC4C5 nitro blur
+            ptr = nitroBlur.get(0).get<uint8_t>();           // 0x5CC4C5 nitro blur
             pNitroUp = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 2));
             pNitroDown = WritableFloat(*reinterpret_cast<uint32_t*>(ptr + 22));
             // The ramp moves [0x870900] toward its target (0 or 1) by the step until it is within 1/255. The game's
@@ -1343,7 +1363,7 @@ public:
             }
 
             // ---- fixed step: MainLoop 0x5813C4..0x58141B ----
-            auto blk = hook::get_pattern<uint8_t>("8B 0D ? ? ? ? E8 ? ? ? ? 51 B9 ? ? ? ? D9 1C 24 E8 ? ? ? ? D9 54 24 14 D9 1D ? ? ? ? 89 1D ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 8B 44 24 14 8B 0D ? ? ? ? 50 E8 ? ? ? ? 8B 0D ? ? ? ? 88 5C 24 0C E8 ? ? ? ? EB");
+            auto blk = site("main loop");   // 0x5813C4
             pWorld              = *reinterpret_cast<uint32_t*>(blk + 0x02);                          // 0x890080
             fnGetTimestep       = injector::GetBranchDestination(blk + 0x06).as_int();              // 0x5EA360
             pNetwork            = *reinterpret_cast<uint32_t*>(blk + 0x0D);                          // 0x89CF48
@@ -1358,27 +1378,27 @@ public:
             StepResume          = reinterpret_cast<uintptr_t>(blk + 0x59) + *reinterpret_cast<int8_t*>(blk + 0x58);   // 0x581444
             pTicks              = *reinterpret_cast<uint32_t*>(fnGetTimestep + 0x26);               // 0x865140
             pGameSpeed          = *reinterpret_cast<uint32_t*>(fnApplySpeed + 5);                   // 0x7A5730
-            pPlayer1            = *hook::get_pattern<uint32_t>("8B 0D ? ? ? ? 0F B6 71 21", 2);       // 0x8900B4
+            pPlayer1            = reinterpret_cast<uintptr_t>(Game::pPlayers);                        // 0x8900B4
 
-            pattern = hook::pattern("E8 ? ? ? ? 38 5C 24 0C 75 0A");                                // 0x5814EA AdvanceWorldTime
-            fnAdvanceWorldTime = injector::GetBranchDestination(pattern.get_first()).as_int();       // 0x57A0E0
-            injector::MakeCALL(pattern.get_first(), AdvanceWorldTail, true);
+            uint8_t* advanceCall = site("AdvanceWorldTime call");   // 0x5814EA AdvanceWorldTime
+            fnAdvanceWorldTime = injector::GetBranchDestination(advanceCall).as_int();               // 0x57A0E0
+            injector::MakeCALL(advanceCall, AdvanceWorldTail, true);
             injector::MakeJMP(blk, StepStub, true);
 
             // ---- part 11: replays with the fixed step ----
-            uint8_t* beginFrameCall = hook::get_pattern<uint8_t>("8B 0D ? ? ? ? E8 ? ? ? ? 8B 15 ? ? ? ? 39 5A 1C 74 2C", 6);                              // 0x581388
+            uint8_t* beginFrameCall = site("replay begin frame", 6);   // 0x581388
             fnBeginFrame = injector::GetBranchDestination(beginFrameCall).as_int();                                                                          // 0x581050
-            fnAddData = reinterpret_cast<uintptr_t>(hook::get_pattern("56 8B F1 8B 46 04 85 C0 74 4A 8B 44 24 10 8B 4C 24 0C 8B 54 24 08"));                 // 0x579130
-            pWorldLoop = *hook::get_pattern<uint32_t>("A1 ? ? ? ? 40 89 46 7C D9 05", 1);                                                                     // 0x7FB724
+            fnAddData = reinterpret_cast<uintptr_t>(site("replay add data"));   // 0x579130
+            pWorldLoop = *reinterpret_cast<uint32_t*>(site("world loop counter", 1));   // 0x7FB724
             if (bFixedStep)
             {
                 // GetTimestep's playback wait (0x5EA3AC je -> jmp): the step loop paces the playback
-                auto wait = hook::get_pattern<uint8_t>("8B 08 83 C4 04 85 C9 0F 84 ? ? ? ? 8B 48 18 85 C9 0F 85", 7);
+                auto wait = site("replay playback wait", 7);
                 const uintptr_t target = reinterpret_cast<uintptr_t>(wait) + 6 + *reinterpret_cast<int32_t*>(wait + 2);
                 injector::MakeJMP(wait, target, true);
                 injector::WriteMemory<uint8_t>(wait + 5, 0x90, true);
                 // the game's own determinism check (0x5FA7EB) stays on: playback matches the recording step for step
-                shHandleSnapshot = safetyhook::create_inline(hook::get_pattern("56 8B 74 24 08 57 8D 46 08 8B F9 68 ? ? ? ? 50 89 B7 A0 00 00 00 E8"), HandleSnapshotHook);   // 0x57BFE0
+                shHandleSnapshot = safetyhook::create_inline(site("replay snapshot"), HandleSnapshotHook);   // 0x57BFE0
                 DiagNote("Timebase: replays recorded and played back through the fixed step (snapshot hook %s)", shHandleSnapshot ? "on" : "FAILED");
 
                 // nitrous flames and particles once per frame (ParticlesPerFrame)
@@ -1470,44 +1490,44 @@ public:
             }
 
             // ---- NIS ----
-            pattern = hook::pattern("E8 ? ? ? ? D9 44 24 14 88 9E 94 00 00 00");                    // 0x5AB4CA chase
-            fnChase = injector::GetBranchDestination(pattern.get_first()).as_int();                  // 0x5A44A0
-            injector::MakeCALL(pattern.get_first(), ChaseHook, true);
-            pattern = hook::pattern("E8 ? ? ? ? 8B 0D ? ? ? ? 3B CB 74 0B");                        // 0x581493 camera movers
-            fnCameraMovers = injector::GetBranchDestination(pattern.get_first()).as_int();           // 0x44EFE0 (or a plugin hooked earlier)
-            injector::MakeCALL(pattern.get_first(), CameraMoversHook, true);
-            pattern = hook::pattern("55 8B EC 83 E4 F0 81 EC A4 00 00 00 A1 ? ? ? ? 85 C0 53 56 57 8B D9 0F 85");   // 0x447280 SetCameraMatrix
+            uint8_t* chaseCall = site("NIS chase call");   // 0x5AB4CA chase
+            fnChase = injector::GetBranchDestination(chaseCall).as_int();                            // 0x5A44A0
+            injector::MakeCALL(chaseCall, ChaseHook, true);
+            uint8_t* moversCall = site("camera movers call");   // 0x581493 camera movers
+            fnCameraMovers = injector::GetBranchDestination(moversCall).as_int();                    // 0x44EFE0 (or a plugin hooked earlier)
+            injector::MakeCALL(moversCall, CameraMoversHook, true);
+            auto pattern = hook::pattern("55 8B EC 83 E4 F0 81 EC A4 00 00 00 A1 ? ? ? ? 85 C0 53 56 57 8B D9 0F 85");   // 0x447280 SetCameraMatrix
             if (pattern.size() == 1) shSetCamera = safetyhook::create_inline(pattern.get_first(), SetCameraHook);
             else DiagNote("Timebase: camera speed for the motion blur NOT FOUND");
 
             // ---- vanilla rain at high fps: the gate threshold (0x7A8734) and the simulation call (0x61F3D8) ----
             if (bHighFPSRain)
             {
-                auto gate = hook::get_pattern<uint8_t>("D9 44 24 04 D9 E1 D8 1D ? ? ? ? DF E0 F6 C4 41 ? ? ? ? ? ? 8B 8E EC 01 00 00 51 8B CE E8");     // 0x61F1E1 (the jnp at +0x11 left open: NFSU2 ExtraOptions NOPs it)
+                auto gate = site("rain gate");   // 0x61F1E1 (the jnp at +0x11 left open: NFSU2 ExtraOptions NOPs it)
                 *WritableFloat(*reinterpret_cast<uint32_t*>(gate + 8)) = 0.0f;
-                pattern = hook::pattern("8B CE C7 86 D4 50 00 00 00 00 80 3F E8");                                // 0x61F3CC, call at +0xC
-                fnRainSim = injector::GetBranchDestination(pattern.get(0).get<void>(0xC)).as_int();               // 0x61E700
-                injector::MakeCALL(pattern.get(0).get<void>(0xC), RainSimHook, true);
+                uint8_t* rainCall = site("rain simulation call", 0xC);   // 0x61F3CC, call at +0xC
+                fnRainSim = injector::GetBranchDestination(rainCall).as_int();                                    // 0x61E700
+                injector::MakeCALL(rainCall, RainSimHook, true);
             }
 
             // ---- light trails (part 9) ----
             {
-                auto pass = hook::get_pattern<uint8_t>("53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 56 E8 ? ? ? ? 53 56 E8 ? ? ? ? 53 53 56 E8 ? ? ? ? 8B 0D");   // 0x5CBC66
+                auto pass = site("trail pass flares");   // 0x5CBC66
                 static auto TrailPassBegin = safetyhook::create_mid(pass, [](SafetyHookContext&) { TB::inTrailPass = true; });
                 static auto TrailPassEnd = safetyhook::create_mid(pass + 0x2A, [](SafetyHookContext&) { TB::inTrailPass = false; });   // 0x5CBC90
-                auto colour = hook::get_pattern<uint8_t>("D9 E0 89 B4 24 E0 01 00 00 D9 94 24 10 02 00 00 89 B4 24 E4 01 00 00");     // 0x491647
+                auto colour = site("flare vertex colour");   // 0x491647
                 static auto FlareColour = safetyhook::create_mid(colour + 2, [](SafetyHookContext& regs)                              // 0x491649: esi = ARGB
                 {
                     if (TB::inTrailPass) regs.esi = TB::TrailScale(regs.esi);
                 });
                 // overbright's bloom into the trail buffer: its BLENDFACTOR x the trail factors (1 without LightTrailFix)
-                auto bloom = hook::get_pattern<uint8_t>("DB 05 ? ? ? ? 39 35 ? ? ? ? 74 08 DD D8 D9 05 ? ? ? ? E8 ? ? ? ? 8B 0D ? ? ? ? 8B 11 8B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 C1 E6 08 0B F0 56 68 C1 00 00 00");   // 0x5CCB49
+                auto bloom = site("overbright bloom factor");   // 0x5CCB49
                 static auto BloomFactor = safetyhook::create_mid(bloom + 0x34, [](SafetyHookContext& regs) { regs.esi = TB::TrailScale(regs.esi); });   // 0x5CCB7D: esi = BLENDFACTOR
                 if (bLightTrailFix)
-                    shRenderNeon = safetyhook::create_inline(injector::GetBranchDestination(hook::get_pattern<uint8_t>("8B 86 14 2C 00 00 51 8D 96 18 2C 00 00 52 50 57 53 55 8B CE E8", 20)).as_int(), RenderNeonHook);   // 0x615AC7 -> 0x60D7F0
+                    shRenderNeon = safetyhook::create_inline(injector::GetBranchDestination(site("car neon", 20)).as_int(), RenderNeonHook);   // 0x615AC7 -> 0x60D7F0
                 if (nLightTrailBlend == 1)
                 {
-                    auto comp = hook::get_pattern<uint8_t>("6A FF 6A 02 6A 02 6A 01 8D 44 24 10 50 68 ? ? ? ? 6A 01 51 E8");             // 0x5CBD91
+                    auto comp = site("trail composite");   // 0x5CBD91
                     injector::WriteMemory<uint8_t>(comp + 5, 0x0A, true);   // SrcBlend ONE -> INVDESTCOLOR ("screen"); DestBlend stays ONE
                 }
             }
@@ -1545,71 +1565,80 @@ public:
                      bHighFPSRain ? 1 : 0, bLightTrailFix ? 1 : 0, nLightTrailBlend, nLightTrailBlend == 1 ? "screen" : "additive");
 
             // ---- part 10: more per-frame laws ----
+            auto pSpeedInc = hook::pattern("D9 81 40 05 00 00 D9 05 ? ? ? ? D8 C1 D9 5C 24 08");                  // 0x5F50E9
+            auto pRpmInc = hook::pattern("D9 05 ? ? ? ? D8 C1 D9 5C 24 0C D9 44 24 08 D8 5C 24 0C");              // 0x5F5241
+            auto pShake = hook::pattern("8B 50 10 8D 8F 80 00 00 00 51 52 E8");                                   // 0x60A139
+            PatternCheck fixes("Timebase HighFPSFixes");
             if (bHighFPSFixes)
             {
+                fixes.Need(pSpeedInc, "fake rpm speed slew"); fixes.Need(pRpmInc, "fake rpm slew"); fixes.Need(pShake, "camera shake call");
+            }
+            if (bHighFPSFixes && fixes.Report())
+            {
                 // FEng clock
-                auto feng = hook::get_pattern<uint8_t>("D9 05 ? ? ? ? 50 D8 0D ? ? ? ? E8 ? ? ? ? 8B 4F 08 50 E8");               // 0x5662E9
-                pRealTimeElapsed = *reinterpret_cast<float**>(feng + 2);                                                           // 0x865198
+                auto feng = site("FEng clock");   // 0x5662E9
                 fnFEngUpdate = injector::GetBranchDestination(feng + 0x16).as_int();                                              // 0x558C00
                 injector::MakeCALL(feng + 0x16, FEngUpdateHook, true);                                                           // 0x5662FF
                 // RealTimeFrames: no "at least 1 per frame"
-                injector::WriteMemory<uint8_t>(hook::get_pattern<uint8_t>("DD D8 75 05 B8 01 00 00 00 D9 05", 2), 0xEB, true);   // 0x57A084 jne -> jmp
+                injector::WriteMemory<uint8_t>(site("real-time frame counter", 2), 0xEB, true);   // 0x57A084 jne -> jmp
                 // dyno camera: fild [RealTimeFramesElapsed] -> fld [dynoFrames]
-                auto dyno = hook::get_pattern<uint8_t>("8B 4E 34 89 4E 2C DB 05 ? ? ? ? D8 0D ? ? ? ? D9 C0", 6);                 // 0x44F379
+                auto dyno = site("dyno camera", 6);   // 0x44F379
                 injector::WriteMemory<uint8_t>(dyno, 0xD9, true);
                 injector::WriteMemory<uint32_t>(dyno + 2, reinterpret_cast<uint32_t>(&dynoFrames), true);
                 // garage wheel spin: fld [0.5] -> fld [wheelStep]
-                auto wheel = hook::get_pattern<uint8_t>("85 C0 75 31 D9 05 ? ? ? ? D8 05 ? ? ? ? D9 15", 4);                     // 0x6311B3
+                auto wheel = site("garage wheel spin", 4);   // 0x6311B3
                 injector::WriteMemory<uint32_t>(wheel + 2, reinterpret_cast<uint32_t>(&wheelStep), true);
                 // car effects from the per-step terrain effects: 60 calls per second per emitter (TriggerEffectHook)
-                terrainFxLo = reinterpret_cast<uintptr_t>(hook::get_pattern("55 8B EC 83 E4 F0 83 EC 74 D9 05 ? ? ? ? 53 56 8B F1 D8 9E AC 09 00 00"));   // 0x5F5730
+                terrainFxLo = reinterpret_cast<uintptr_t>(site("car terrain effects"));   // 0x5F5730
                 terrainFxHi = terrainFxLo + (0x5F618E - 0x5F5730);
                 bottomOutRet = terrainFxLo + (0x5F5DAB - 0x5F5730);
-                shTriggerEffect = safetyhook::create_inline(hook::get_pattern("51 8B 81 54 05 00 00 85 C0 89 44 24 00 0F 84"), TriggerEffectHook);   // 0x61FB00
+                shTriggerEffect = safetyhook::create_inline(site("car effects"), TriggerEffectHook);   // 0x61FB00
                 // orbit camera: zoom factor^(60 dt), angle rate x 60 dt
-                auto orbitK = []() { return TB::pRealTimeElapsed ? std::clamp(*TB::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) : 1.0f; };
-                static auto OrbitZoom = safetyhook::create_mid(hook::get_pattern<uint8_t>("81 7E 58 00 00 80 3F 74 09 D9 46 58 D8 4E 48 D9 5E 48 D9 46 48", 0x12),   // 0x44B671
+                auto orbitK = []() { return Game::pRealTimeElapsed ? std::clamp(*Game::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) : 1.0f; };
+                static auto OrbitZoom = safetyhook::create_mid(site("orbit camera zoom", 0x12),   // 0x44B671
                     [](SafetyHookContext& regs)
                     {
                         const float f = *reinterpret_cast<float*>(regs.esi + 0x58);
-                        if (f == 1.0f || f <= 0.0f || !TB::pRealTimeElapsed) return;
-                        const float k = std::clamp(*TB::pRealTimeElapsed * 60.0f, 0.0f, 6.0f);
+                        if (f == 1.0f || f <= 0.0f || !Game::pRealTimeElapsed) return;
+                        const float k = std::clamp(*Game::pRealTimeElapsed * 60.0f, 0.0f, 6.0f);
                         *reinterpret_cast<float*>(regs.esi + 0x48) *= powf(f, k - 1.0f);   // vanilla applied f once: f^k in all
                     });
-                static auto OrbitYaw = safetyhook::create_mid(hook::get_pattern<uint8_t>("66 8B 4E 3C 66 01 4E 32 8B 46 68", 4),   // 0x44B71D add [esi+0x32], cx
+                static auto OrbitYaw = safetyhook::create_mid(site("orbit camera yaw", 4),   // 0x44B71D add [esi+0x32], cx
                     [](SafetyHookContext& regs)
                     {
-                        if (!TB::pRealTimeElapsed) return;
-                        float v = static_cast<int16_t>(regs.ecx & 0xFFFF) * std::clamp(*TB::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) + TB::orbitCarry[0];
+                        if (!Game::pRealTimeElapsed) return;
+                        float v = static_cast<int16_t>(regs.ecx & 0xFFFF) * std::clamp(*Game::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) + TB::orbitCarry[0];
                         const int16_t i = static_cast<int16_t>(lrintf(v)); TB::orbitCarry[0] = v - i;
                         regs.ecx = (regs.ecx & 0xFFFF0000u) | static_cast<uint16_t>(i);
                     });
-                static auto OrbitPitch = safetyhook::create_mid(hook::get_pattern<uint8_t>("66 8B 46 38 66 01 46 30 8B 0D", 4),   // 0x44B75D add [esi+0x30], ax
+                static auto OrbitPitch = safetyhook::create_mid(site("orbit camera pitch", 4),   // 0x44B75D add [esi+0x30], ax
                     [](SafetyHookContext& regs)
                     {
-                        if (!TB::pRealTimeElapsed) return;
-                        float v = static_cast<int16_t>(regs.eax & 0xFFFF) * std::clamp(*TB::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) + TB::orbitCarry[1];
+                        if (!Game::pRealTimeElapsed) return;
+                        float v = static_cast<int16_t>(regs.eax & 0xFFFF) * std::clamp(*Game::pRealTimeElapsed * 60.0f, 0.0f, 6.0f) + TB::orbitCarry[1];
                         const int16_t i = static_cast<int16_t>(lrintf(v)); TB::orbitCarry[1] = v - i;
                         regs.eax = (regs.eax & 0xFFFF0000u) | static_cast<uint16_t>(i);
                     });
                 (void)orbitK;
                 // 200 Hz package: fake rpm slew per second instead of per call, camera shake trigger x min(1, 60 dt)
-                auto speedInc = hook::get_pattern<uint8_t>("D9 81 40 05 00 00 D9 05 ? ? ? ? D8 C1 D9 5C 24 08", 8);                // 0x5F50F1
-                auto rpmInc = hook::get_pattern<uint8_t>("D9 05 ? ? ? ? D8 C1 D9 5C 24 0C D9 44 24 08 D8 5C 24 0C", 2);            // 0x5F5243
+                auto speedInc = pSpeedInc.get_first<uint8_t>(8);                                                                  // 0x5F50F1
+                auto rpmInc = pRpmInc.get_first<uint8_t>(2);                                                                      // 0x5F5243
                 float* s = *reinterpret_cast<float**>(speedInc); float* r = *reinterpret_cast<float**>(rpmInc);
                 if (*s == 1.0f && *r == 50.0f) { injector::UnprotectMemory(s, 4); injector::UnprotectMemory(r, 4); pMaxSpeedInc = s; pMaxRPMInc = r; }
-                auto shake = hook::get_pattern<uint8_t>("8B 50 10 8D 8F 80 00 00 00 51 52 E8", 11);                               // 0x60A144
+                auto shake = pShake.get_first<uint8_t>(11);                                                                       // 0x60A144
                 fnCameraShake = injector::GetBranchDestination(shake).as_int();                                                   // 0x572E50
                 injector::MakeCALL(shake, CameraShakeHook, true);
                 DiagNote("Timebase: HighFPSFixes on (FEng clock, real-time frame counter, dyno camera, garage wheels, car effect strength, orbit camera)");
             }
 
             // ---- audio clock: the call of EAXSound::Update (0x5814A8) ----
-            if (bHighFPSAudio)
+            PatternCheck audio("Timebase HighFPSAudioFix");
+            if (bHighFPSAudio && !Game::GetTicker) audio.Miss("ticker");
+            if (bHighFPSAudio && audio.Report())
             {
-                pattern = hook::pattern("8B 0D ? ? ? ? 3B CB 74 0B A1 ? ? ? ? 50 E8");               // 0x581498, call at +0x10
-                fnEAXSoundUpdate = injector::GetBranchDestination(pattern.get(0).get<void>(0x10)).as_int();   // 0x483B40
-                injector::MakeCALL(pattern.get(0).get<void>(0x10), EAXSoundUpdateHook, true);
+                uint8_t* soundCall = site("EAXSound::Update call", 0x10);   // 0x581498, call at +0x10
+                fnEAXSoundUpdate = injector::GetBranchDestination(soundCall).as_int();                  // 0x483B40
+                injector::MakeCALL(soundCall, EAXSoundUpdateHook, true);
                 DiagNote("Timebase: HighFPSAudioFix on (EAXSound::Update call, previous target 0x%08X%s)", static_cast<unsigned>(fnEAXSoundUpdate),
                          fnEAXSoundUpdate == 0x483B40 ? "" : " - another plugin had this call, it is still called");
             }

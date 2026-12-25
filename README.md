@@ -32,6 +32,7 @@ It is one `.asi` file. The game files stay untouched.
 - Built-in Xbox pad and keyboard support with rebinding in the game's own controls page, where X / C clears a binding (based on xan1242's NFSU-XtendedInput).
 - Rumble from what the car does: crashes, scrapes, landings, nitrous, spinning and locking wheels on the Xbox impulse triggers.
 - **DualSense** (PS5) over USB and Bluetooth: adaptive triggers with a pedal-like resistance, trigger vibration, light bar, PlayStation button names, optional gyro steering.
+- **DualShock 4** (PS4) over USB, Bluetooth or the wireless adapter: vibration, light bar, PlayStation button names, optional gyro steering.
 - PlayStation or Xbox button icons in the menus, in the style of the console versions, picked by the device you use.
 
 **Camera**
@@ -66,7 +67,7 @@ Most of it can be set in the game's own menus (Options > Display > Advanced, Opt
 
 Coming from the old WidescreenFix? Leave your `NFSUnderground2.WidescreenFix.ini` where it is for the first start. NFSU2UltimateFix takes your settings and key bindings over into its own files.
 
-**DualSense players:** turn Steam Input off for the game, and close DS4Windows or DualSenseX. Otherwise the controller shows up twice.
+**DualSense / DualShock 4 players:** turn Steam Input off for the game, and close DS4Windows or DualSenseX. Otherwise the controller shows up twice.
 
 ## Works with / conflicts
 

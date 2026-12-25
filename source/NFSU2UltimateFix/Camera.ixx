@@ -315,7 +315,7 @@ namespace FOV
         if ((!dynOn && !shakeOn) || !view) return;
         const int idx = *reinterpret_cast<const int*>(view + 4);
         if (idx != 1 && idx != 4) return;
-        if (*reinterpret_cast<const int*>(0x828640) != 0 || *reinterpret_cast<const int*>(0x8654A4) != 6)
+        if (*reinterpret_cast<const int*>(0x828640) != 0 || *Game::pGameFlowState != 6)
         {
             factor = 1.0f; shakeAmp = 0.0f; dip = 0.0f; dipT = -1.0f; lastCar = 0; last.QuadPart = 0;   // the next race starts from the game's camera
             return;
@@ -338,7 +338,7 @@ namespace FOV
             const float tau = smoothMs / 1000.0f;
             factor += (target - factor) * (tau > 0.0f ? 1.0f - expf(-dt / tau) : 1.0f);
             // Shift dip: an upshift (higher forward gear in the same car) while the widening runs.
-            const uintptr_t player = *reinterpret_cast<const uintptr_t*>(0x8900B4);
+            const uintptr_t player = Game::pPlayers[0];
             const uintptr_t car = player ? *reinterpret_cast<const uintptr_t*>(player + 4) : 0;
             const int gear = car ? *reinterpret_cast<const int*>(car + 0x434) : -1;
             if (car != lastCar) lastGear = gear;
@@ -360,7 +360,10 @@ namespace FOV
             else if (!shakeOn || !c || !c->shake || frozen) shakeAmp = 0.0f;
             else
             {
-                shakeTime += dt;
+                // Wrapped at 20 pi s: every sway frequency below (6.9, 4.3, 5.1, 8.3, 3.7, 6.1 rad/s) turns a whole number
+                // of times in it, so the sway stays continuous and the float keeps its precision in long sessions.
+                constexpr float kShakePeriod = 62.8318531f;
+                shakeTime = fmodf(shakeTime + dt, kShakePeriod);
                 const float v0 = shakeFullSpeed * 0.3f;
                 float ts = kmh <= v0 ? 0.0f : std::min((kmh - v0) / (shakeFullSpeed - v0), 1.0f);
                 ts = ts * ts * (3.0f - 2.0f * ts);
@@ -528,7 +531,8 @@ public:
                 const uint8_t* call = reinterpret_cast<const uint8_t*>(kProjCall);
                 const uint16_t* table = reinterpret_cast<const uint16_t*>(kPovTable);
                 const bool ok = modePattern.size() == 1 && call[0] == 0xE8 && injector::GetBranchDestination(kProjCall).as_int() == kProj &&
-                                call[-3] == 0x56 && call[-2] == 0x8B && call[-1] == 0xCB && table[0] == 0x32DC && table[2] == 0x4000;
+                                call[-3] == 0x56 && call[-2] == 0x8B && call[-1] == 0xCB && table[0] == 0x32DC && table[2] == 0x4000 &&
+                                Game::pGameFlowState && Game::pPlayers;   // read by Before()
                 if (ok)
                 {
                     memcpy(povOrig, table, sizeof(povOrig));
@@ -543,6 +547,9 @@ public:
 
             // CubicCameraMover::Update's look-at call: fixed hood camera with FixedHoodCam, mouse look with [MOUSELOOK] MouseLook.
             auto pattern = hook::pattern("E8 ? ? ? ? 8B 4E ? 8D 84 24 ? ? ? ? 50 51");
+            PatternCheck chk("Camera hood view and mouse look");
+            chk.Need(pattern, "look-at call");
+            if (!chk.Report()) return;
             hb_eCreateLookAtMatrix.fun = injector::MakeCALL(pattern.get_first(), eCreateLookAtMatrix, true).get();
 
             // Hood camera: only if the look-at call above is the camera mover's (0x453B44, v1.2).
@@ -563,7 +570,9 @@ public:
                     DiagNote("Camera: fixed hood camera on (horizon %s)", HOOD::bHorizonLock ? "level" : "rolls with the car");
                 }
                 auto pan = hook::pattern("83 EC 14 A1 ? ? ? ? D9 40 04 D9 41 78 D8 20");                               // 0x45DE60
-                if (pan.size() == 1) HOOD::shPan = safetyhook::create_inline(pan.get_first(), HOOD::PanHook);
+                static const uint8_t kPanStore[] = { 0x66, 0x89, 0x0D, 0x80, 0xBB, 0x82, 0x00 };   // +0x63 mov [0x82BB80], cx (written by PanHook)
+                if (pan.size() == 1 && memcmp(pan.get_first(0x63), kPanStore, sizeof(kPanStore)) == 0)
+                    HOOD::shPan = safetyhook::create_inline(pan.get_first(), HOOD::PanHook);
                 DiagNote("Camera: engine centred in the hood view %s", HOOD::shPan ? (HOOD::bCenterEngine ? "on" : "off") : "NOT FOUND");
             }
 

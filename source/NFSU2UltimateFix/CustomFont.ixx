@@ -6,6 +6,8 @@ module;
 #include <vector>
 #include <string>
 #include <map>
+#include <charconv>
+#include <system_error>
 
 export module CustomFont;
 
@@ -66,6 +68,15 @@ namespace CF
         const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
         return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
     }
+    // The number at the start of a (trimmed) value, as atof / atoi read it but whatever the locale; 0 without one, as they give.
+    template <class T> T Number(const std::string& s)
+    {
+        const char* b = s.data();
+        const char* e = b + s.size();
+        if (b != e && *b == '+') ++b;
+        T v{};
+        return std::from_chars(b, e, v).ec == std::errc() ? v : T{};
+    }
 
     // "NAME = value" per line. With sections only the lines of that section; the .txt has none and also counts "/" and "[" as comments.
     std::map<std::string, std::string> ReadKeys(const std::filesystem::path& file, const char* section)
@@ -93,10 +104,11 @@ namespace CF
     {
         std::ifstream in(file, std::ios::binary);
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        for (size_t o = 0; o + 8 <= d.size();)
+        for (size_t o = 0; d.size() - o >= 8;)
         {
             const uint32_t id = *reinterpret_cast<const uint32_t*>(&d[o]), size = *reinterpret_cast<const uint32_t*>(&d[o + 4]);
-            if (id == kFontChunk && size >= 520 + kHead && o + 8 + size <= d.size())
+            if (size > d.size() - o - 8) break;                // runs past the end: the rest of the file is broken
+            if (id == kFontChunk && size >= 520 + kHead)
             {
                 const char* name = reinterpret_cast<const char*>(&d[o + 8]);
                 if (_stricmp(std::string(name, strnlen(name, 256)).c_str(), c.name.c_str()) == 0)
@@ -146,7 +158,7 @@ namespace CF
                 c.path = (dir / e.path().filename()).string();
                 if (c.path.size() >= 60) { bad += " " + c.path + " (path too long)"; continue; }   // ResourceFile keeps 60 characters
                 if (!ReadFontChunk(e.path(), c)) { bad += " " + c.path + " (no font " + c.name + ")"; continue; }
-                if (scales.contains(c.name)) c.scale = std::max(0.0f, float(atof(scales[c.name].c_str())));
+                if (scales.contains(c.name)) c.scale = std::max(0.0f, float(Number<double>(scales[c.name])));
                 customs.push_back(std::move(c));
             }
         }
@@ -276,8 +288,8 @@ public:
             std::map<std::string, std::string> main;
             for (const auto& f : IniFiles()) main.merge(ReadKeys(f, "MAIN"));
             folder = main.contains("FONTFOLDER") && !main["FONTFOLDER"].empty() ? main["FONTFOLDER"] : "CustomFonts";
-            mid = main.contains("THRESHOLDMID") ? atoi(main["THRESHOLDMID"].c_str()) : 960;
-            high = main.contains("THRESHOLDHIGH") ? atoi(main["THRESHOLDHIGH"].c_str()) : 1200;
+            mid = main.contains("THRESHOLDMID") ? Number<int>(main["THRESHOLDMID"]) : 960;
+            high = main.contains("THRESHOLDHIGH") ? Number<int>(main["THRESHOLDHIGH"]) : 1200;
             if (!std::filesystem::is_directory(game / folder)) return;
 
             // every site must still be the game's code

@@ -27,7 +27,7 @@ import Diagnostics;
 //  6. Optional ([HUD] WidescreenSplash): full-screen 640 x 480 front-end images are widened to 16:9, for HD splash packs.
 // HD films: Movies.ixx (MP4 at their own size, VP6 by the texture's real height).
 
-export constexpr uint32_t TexHash(const char* s) { uint32_t h = 0xFFFFFFFF; while (*s) h = h * 33 + uint8_t(*s++); return h; }   // bStringHash
+export constexpr uint32_t TexHash(const char* s) { return StringHash(s); }   // bStringHash
 
 namespace HD
 {

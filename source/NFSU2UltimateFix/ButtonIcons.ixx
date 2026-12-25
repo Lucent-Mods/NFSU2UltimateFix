@@ -215,7 +215,7 @@ namespace BI
 
     void* AtlasTexture(const uint8_t* fontInfo)
     {
-        auto* d = *reinterpret_cast<IDirect3DDevice9**>(0x870974);
+        IDirect3DDevice9* d = Direct3DDevice;
         if (!fontInfo || !d || bFailed) return nullptr;
         if (d != dev)
         {
@@ -292,8 +292,9 @@ public:
             auto textW = hook::pattern("56 8B 74 24 08 57 6A 00 6A 00 6A 00 56 8B F9 E8");                     // 0x50BEC0
             auto textH = hook::pattern("51 53 8B 5C 24 0C 85 DB 55 8B E9 75 0C");                              // 0x50BF40
             auto lines = hook::pattern("83 EC 10 56 8B 74 24 18 85 F6 89 4C 24 0C 75 09");                     // 0x50C080
+            static const uint8_t kLastTexture[] = { 0x8B, 0x0D, 0x40, 0x09, 0x87, 0x00 };   // 0x5BCC39 mov ecx, [0x870940] (cleared by AtlasTexture)
             if (render.size() != 1 || quad.size() != 1 || search.size() != 1 || lineW.size() != 1 || textW.size() != 1 ||
-                textH.size() != 1 || lines.size() != 1)
+                textH.size() != 1 || lines.size() != 1 || memcmp(reinterpret_cast<const void*>(0x5BCC39), kLastTexture, sizeof(kLastTexture)) != 0)
             {
                 DiagNote("ButtonIcons: NOT FOUND");
                 return;

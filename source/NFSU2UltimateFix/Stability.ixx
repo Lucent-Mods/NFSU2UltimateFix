@@ -3,6 +3,7 @@ module;
 #include <stdafx.h>
 #include <intrin.h>
 #include <string>
+#include <cstdarg>
 
 export module Stability;
 
@@ -64,7 +65,10 @@ namespace ST
     int __cdecl NameFormat(char* buf, const char* fmt, va_list va)       // the 256-byte buffer of FEngHashString
     {
         auto vsp = reinterpret_cast<int(__cdecl*)(char*, const char*, va_list)>(fnVSPrintf);
-        const int n = vsp(nullptr, fmt, va);
+        va_list count;                                                   // the count gets its own copy, the write uses va
+        va_copy(count, va);
+        const int n = vsp(nullptr, fmt, count);
+        va_end(count);
         if (n < 0 || n > 255)
         {
             buf[0] = 0;
@@ -157,6 +161,7 @@ namespace ST
 
     // ---------------------------------------------------------------- 2. file request guard
     CRITICAL_SECTION fileCS;
+    HANDLE fileReleased = nullptr;              // manual-reset: set by every release, reset under fileCS before a wait
     typedef int (__fastcall* Open_t)(uint8_t* self, void* edx, const char* path, int mode, int* out);
     typedef void (__fastcall* Release_t)(uint8_t* self, void* edx, int index);
     Open_t fnOpen = nullptr;
@@ -168,7 +173,18 @@ namespace ST
     int __fastcall OpenHook(uint8_t* self, void* edx, const char* path, int mode, int* out)
     {
         EnterCriticalSection(&fileCS);
-        for (int i = 0; i < 200 && FreeEmpty(self); ++i) { LeaveCriticalSection(&fileCS); Sleep(1); EnterCriticalSection(&fileCS); }
+        // An empty list waits up to 200 ms for a release. The event is reset while fileCS is held and set by the release
+        // under fileCS, so a release between the check and the wait is not missed.
+        const DWORD start = GetTickCount();
+        while (FreeEmpty(self))
+        {
+            const DWORD waited = GetTickCount() - start;
+            if (waited >= 200) break;
+            ResetEvent(fileReleased);
+            LeaveCriticalSection(&fileCS);
+            WaitForSingleObject(fileReleased, 200 - waited);
+            EnterCriticalSection(&fileCS);
+        }
         if (FreeEmpty(self)) { LeaveCriticalSection(&fileCS); return -1; }   // "cannot open" instead of the NULL write
         const int r = fnOpen(self, edx, path, mode, out);
         LeaveCriticalSection(&fileCS);
@@ -178,6 +194,7 @@ namespace ST
     {
         EnterCriticalSection(&fileCS);
         fnRelease(self, edx, index);
+        SetEvent(fileReleased);                 // wakes an open that waits for a free request
         LeaveCriticalSection(&fileCS);
     }
 
@@ -312,12 +329,12 @@ public:
             auto pFileSys = hook::pattern("33 C0 C7 06 ? ? ? ? 89 46 28 89 46 24");                                                      // 0x6F6B83 (vtable 0x7C2E2C)
             auto pMalloc = hook::pattern("FF 35 ? ? ? ? FF 74 24 08 E8 ? ? ? ? 59 59 C3");                                               // 0x75C6C8 malloc, free at +0x12
             auto pD3DX = hook::pattern("8B F9 75 07 33 C0 E9 ? ? ? ? 53 33 DB 3B F3 0F 8E");                                             // 0x65BE21 (D3DX name / handle test)
-            std::string missing;
-            auto need = [&](hook::pattern& p, const char* what) { if (p.size() != 1) missing += std::string("\n- ") + what; };
-            need(pWareMalloc, "bWareMalloc"); need(pFree, "bFree"); need(pStreamHeap, "StreamHeap_Alloc"); need(pFileSys, "RealSystem file system");
-            need(pMalloc, "CRT malloc / free"); need(pD3DX, "D3DX name test");
-            if (!missing.empty())
+            PatternCheck chk("Stability");
+            chk.Need(pWareMalloc, "bWareMalloc"); chk.Need(pFree, "bFree"); chk.Need(pStreamHeap, "StreamHeap_Alloc"); chk.Need(pFileSys, "RealSystem file system");
+            chk.Need(pMalloc, "CRT malloc / free"); chk.Need(pD3DX, "D3DX name test");
+            if (!chk.Ok())
             {
+                const std::string missing = chk.List("\n- ");
                 DiagNote("Stability: OFF - this SPEED2.EXE is not v1.2 US, not found:%s", missing.c_str());
                 MessageBoxA(nullptr, ("This SPEED2.EXE is not the one these fixes were made for (v1.2 US). Not found:" + missing +
                     "\n\nPool lock, file request guard and LAA fixes stay off; the game runs as without them.").c_str(),
@@ -408,6 +425,7 @@ public:
                 std::string by = OwnerOutsideGame(vt[3]);
                 if (by.empty()) by = OwnerOutsideGame(vt[4]);
                 if (!by.empty()) DiagNote("Stability: FileGuard left to %s (file system slots already replaced)", by.c_str());
+                else if (!(fileReleased = CreateEventW(nullptr, TRUE, FALSE, nullptr))) DiagNote("Stability: FileGuard FAILED (event)");
                 else
                 {
                     InitializeCriticalSectionAndSpinCount(&fileCS, 4000);
